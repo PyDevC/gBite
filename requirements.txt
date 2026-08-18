@@ -1,0 +1,2 @@
+nanobind<=2.9
+scikit-build-core

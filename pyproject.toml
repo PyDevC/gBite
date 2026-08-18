@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "gbite"
+version = "0.1.0"
+description = "Runtime For ML Models"
+requires-python = ">=3.10"
+dependencies = ["torch"]
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+wheel.packages = ["gBite"]
+build-dir = "build/{wheel_tag}"
+editable.rebuild = true
+
+[tool.scikit-build.cmake.define]
+CMAKE_C_COMPILER = "clang"
+CMAKE_CXX_COMPILER = "clang++"
+MLIR_DIR="/path/to/llvm-project/build/lib/cmake/mlir"
+LLVM_DIR="/path/to/llvm-project/build/lib/cmake/mlir"
+CMAKE_EXPORT_COMPILE_COMMANDS="ON"

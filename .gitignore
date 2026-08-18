@@ -1,4 +1,9 @@
 # Python ignores
 __pycache__/
 *.egg-info/
+build/
 dist/
+
+# Benchmark
+benchmark/.cache/
+benchmark/venv/

@@ -1,5 +1,5 @@
 # gBite
 
-gBite is a PyTorch compile backend, designed to optimize and generate Trtion kernels for performance with dynamic shapes.
+gBite is a Runtime for ML models, supporting NVIDIA and AMD GPUs.
 
 > [!NOTE] Project is under development

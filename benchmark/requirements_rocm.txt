@@ -1,0 +1,5 @@
+--index-url https://download.pytorch.org/whl/rocm7.14
+
+torch==2.14.0+rocm7.14
+pytorch-triton-rocm==3.5.1
+pyrsmi==1.1.0
