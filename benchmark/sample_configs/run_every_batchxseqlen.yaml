@@ -1,0 +1,18 @@
+models:
+  - hf_albert
+  - hf_bert
+  - hf_distilbert
+backends:
+  - eager
+  - inductor
+dynamic: True
+compile_strategy: one_shape
+profile: False
+print: True
+save_metrics: True
+seqlen:
+  - 10
+  - 200
+batch_size:
+  - 8
+  - 16

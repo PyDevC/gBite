@@ -1,0 +1,13 @@
+models:
+  - hf_albert
+backends:
+  - inductor
+dynamic: True
+compile_strategy: n_shape
+profile: False
+print: True
+save_metrics: True
+seqlen:
+  - 16
+batch_size:
+  - 1
