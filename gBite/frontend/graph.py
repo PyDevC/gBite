@@ -5,13 +5,13 @@ from typing_extensions import override
 import torch
 from torch.fx.node import Argument, Target
 
-import gBite.ir.node as ir
-from gBite.ir.tensor.tensors import TensorType
+from gBite.ir import TensorType
+from .lowering import lowerings
 
 # inspired by inductor GraphLowering
 class FxGraphLowering(torch.fx.Interpreter):
     """Translates FxGraph into Middle lvl IR for Triton Codegen."""
-    graph_outputs: list[ir.IRNode]
+    graph_outputs: list
 
     def __init__(self, gm, example_inputs):
         super().__init__(gm)
@@ -19,6 +19,7 @@ class FxGraphLowering(torch.fx.Interpreter):
         self.graph_input_names = [] # to be propagated inorder to produce function signatures
         self.graph_inputs = {}
         self.graph_outputs = []
+        self.operations = []
         self.current_node = None
         self.scheduler = None
         self.current_device = None
@@ -52,9 +53,9 @@ class FxGraphLowering(torch.fx.Interpreter):
             meta_val = None
 
         if meta_val is not None:
-            tensor = TensorType.create(meta_val.shape, meta_val.dtype)
+            tensor = TensorType(meta_val.shape, meta_val.dtype)
         else:
-            tensor = TensorType.create(example.shape, example.dtype)
+            tensor = TensorType(example.shape, example.dtype)
 
         self.graph_inputs[target] = tensor
         self.graph_input_names.append(target)
@@ -83,7 +84,12 @@ class FxGraphLowering(torch.fx.Interpreter):
         # you have the target, take it and see if it's lowerable, if yes then create an opeartion
         # you should probably store the ops in a list since it's better to have a flatten list of Ops.
         # after storeing them to ops you can create another statement later on.
-        pass
+        if target not in lowerings:
+            return target
+
+        ir_op = lowerings[target] # type: ignore
+        self.operations.append(ir_op)
+        return ir_op
 
     @override
     def call_method(

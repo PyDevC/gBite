@@ -1,4 +1,4 @@
-from ..tensor.tensors import TensorType
+from ..tensor import TensorType
 
 
 class SoftmaxOp:
