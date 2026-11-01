@@ -1,5 +1,2 @@
-from . import IRNode
-
-__all__ = [
-    "IRNode"
-]
+from .tensor import *
+from .compute import *
