@@ -1,0 +1,30 @@
+from ..tensor.tensors import TensorType
+
+
+class SoftmaxOp:
+    def __init__(self, tensor: TensorType, dims=1):
+        self.tensor = tensor
+        self.dims = dims
+
+class MatmulOp:
+    def __init__(self, x_tensor: TensorType, y_tensor: TensorType):
+        self.x_tensor = x_tensor
+        self.y_tensor = y_tensor
+
+class BatchNormOp:
+    def __init__(self, tensor: TensorType):
+        self.tensor = tensor
+
+class LayerNormOp:
+    def __init__(self, tensor: TensorType):
+        self.tensor = tensor
+
+class BMatmulOp:
+    def __init__(self, x_tensor: TensorType, y_tensor: TensorType):
+        self.x_tensor = x_tensor
+        self.y_tensor = y_tensor
+
+class LinearOp:
+    def __init__(self, tensor: TensorType, weight: TensorType):
+        self.tensor = tensor
+        self.weight = weight
