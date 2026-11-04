@@ -9,6 +9,7 @@ __all__ = [
 
 @register_backend
 def bite_compile(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor], **kwargs) -> Callable:
-    from frontend import compile_trace
+    from gBite.frontend import compile_trace
 
-    return compile_trace(gm, example_inputs, kwargs=kwargs)
+    compiled = compile_trace(gm, example_inputs, kwargs=kwargs)
+    return gm
