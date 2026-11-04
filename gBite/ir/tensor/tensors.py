@@ -1,4 +1,5 @@
 from enum import Enum
+from typing import Any
 
 import torch
 
@@ -24,58 +25,60 @@ class TensorOp(Enum):
     GE = 9
     EQ = 10
     NE = 11
+    TanH = 12
 
     # Shape ops
-    View = 12
-    Reshape = 13
-    Flatten = 14
-    Squeeze = 15
-    UnSqueeze = 16
-    Transpose = 17
-    Premute = 18
-    Expand = 19
-    Repeat = 20
-    Slice = 21
+    View = 13
+    Reshape = 14
+    Flatten = 15
+    Squeeze = 16
+    UnSqueeze = 17
+    Transpose = 18
+    Premute = 19
+    Expand = 20
+    Repeat = 21
+    Slice = 22
 
     # Tensor Construction ops
-    Tensor = 22
-    Empty = 23
-    Zeros = 24
-    Ones = 25
-    Full = 26
-    Arange = 27
-    ToDtype = 29
+    Tensor = 23
+    Empty = 24
+    Zeros = 25
+    Ones = 26
+    Full = 27
+    Arange = 28
+    ToDtype = 30
 
     # Tensor Index ops
-    Index = 30
-    IndexPut = 31
-    Gather = 32
-    Scatter = 33
-    ScatterAdd = 34
-    MaskedFill = 35
-    Where = 36
-    Cat = 37
-    Stack = 38
-    Split = 39
-    Chunk = 40
+    Index = 31
+    IndexPut = 32
+    Gather = 33
+    Scatter = 34
+    ScatterAdd = 35
+    MaskedFill = 36
+    Where = 37
+    Cat = 38
+    Stack = 39
+    Split = 40
+    Chunk = 41
 
     # Tensor Reduce ops
-    Sum = 41
-    Mean = 42
-    Prod = 43
-    Max = 44
-    Min = 45
-    ArgMax = 46
-    ArgMin = 47
-    Var = 48
-    Std = 49
-    Any = 50
-    All = 51
+    Sum = 42
+    Mean = 43
+    Prod = 44
+    Max = 45
+    Min = 46
+    ArgMax = 47
+    ArgMin = 48
+    Var = 49
+    Std = 50
+    Any = 51
+    All = 52
 
 class PointwiseOp:
-    def __init__(self, op: TensorOp, tensor: TensorType, inplace=False):
+    def __init__(self, op: TensorOp, tensor: TensorType, other: Any=None, inplace=False):
         self.op = op
         self.tensor = tensor
+        self.other = other
         self.inplace = inplace
 
 class ShapeOp:

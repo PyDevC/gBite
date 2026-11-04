@@ -28,3 +28,12 @@ class LinearOp:
     def __init__(self, tensor: TensorType, weight: TensorType):
         self.tensor = tensor
         self.weight = weight
+
+class EmbeddingOp:
+    def __init__(self, tensor: TensorType):
+        self.tensor = tensor
+
+class DropoutOp:
+    def __init__(self, tensor: TensorType, p: float=0.0):
+        self.tensor = tensor
+        self.p = p

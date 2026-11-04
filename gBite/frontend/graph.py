@@ -100,7 +100,7 @@ class FxGraphLowering(torch.fx.Interpreter):
         if target not in lowerings:
             if self.full_lowering:
                 raise ValueError(f"Function call {target} is not lowerable from {lowerings.keys()}")
-            return target
+            return super().call_function(target, args, kwargs)
 
         ir_op = lowerings[target] # type: ignore
         self.operations.append(ir_op)
