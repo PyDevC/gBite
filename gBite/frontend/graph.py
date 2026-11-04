@@ -13,9 +13,10 @@ class FxGraphLowering(torch.fx.Interpreter):
     """Translates FxGraph into Middle lvl IR for Triton Codegen."""
     graph_outputs: list
 
-    def __init__(self, gm, example_inputs):
+    def __init__(self, gm, example_inputs, full_lowering=False):
         super().__init__(gm)
         self.example_inputs = example_inputs
+        self.full_lowering = full_lowering
         self.graph_input_names = [] # to be propagated inorder to produce function signatures
         self.graph_inputs = {}
         self.graph_outputs = []
@@ -41,11 +42,26 @@ class FxGraphLowering(torch.fx.Interpreter):
             self.current_device = prior
 
     @override
+    def run(self, *args, **kwargs) -> Any:
+        if not args and self.example_inputs:
+            if isinstance(self.example_inputs, (list, tuple)):
+                args = self.example_inputs
+            else:
+                args = (self.example_inputs)
+
+        return super().run(*args, **kwargs)
+
+    @override
+    def run_node(self, n: torch.fx.Node) -> Any:
+        self.current_node = n
+        return super().run_node(n)
+
+    @override
     def placeholder(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
         self.placeholder_idx += 1
-        example = super().placeholder(target, args, kwargs)
+        example = super().placeholder(target, args, kwargs=kwargs)
 
         if self.current_node is not None:
             meta_val = self.current_node.meta.get("val")
@@ -81,10 +97,9 @@ class FxGraphLowering(torch.fx.Interpreter):
     def call_function(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
-        # you have the target, take it and see if it's lowerable, if yes then create an opeartion
-        # you should probably store the ops in a list since it's better to have a flatten list of Ops.
-        # after storeing them to ops you can create another statement later on.
         if target not in lowerings:
+            if self.full_lowering:
+                raise ValueError(f"Function call {target} is not lowerable from {lowerings.keys()}")
             return target
 
         ir_op = lowerings[target] # type: ignore
@@ -95,15 +110,12 @@ class FxGraphLowering(torch.fx.Interpreter):
     def call_method(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
-        # need to resolve the method and then see which Ops does it executes then lower is same as call_function
         pass
 
     @override
     def call_module(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
-        # need to resolve the module and then see which Ops does it executes then lower is same as call_function
-        # but you might need to decompose it to lower ops and get the operation working
         pass
 
     @override
