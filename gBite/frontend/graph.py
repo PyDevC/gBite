@@ -1,3 +1,4 @@
+import operator
 import contextlib
 from typing import Any, Iterator
 from typing_extensions import override
@@ -97,12 +98,16 @@ class FxGraphLowering(torch.fx.Interpreter):
     def call_function(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
+        if target is operator.getitem and isinstance(args[0], (list, tuple, dict)):
+            return super().call_function(target, args, kwargs)
+
         if target not in lowerings:
             if self.full_lowering:
                 raise ValueError(f"Function call {target} is not lowerable from {lowerings.keys()}")
+
             return super().call_function(target, args, kwargs)
 
-        ir_op = lowerings[target] # type: ignore
+        ir_op = lowerings[target](*args) # type: ignore
         self.operations.append(ir_op)
         return ir_op
 

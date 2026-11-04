@@ -1,7 +1,7 @@
 """Tensor IR shows the computation as tensor operations."""
 
 from .tensors import TensorType, TensorView
-from .tensors import TensorOp, TensorConstructOp, PointwiseOp, TensorIndexOp, ShapeOp, TensorReduceOp
+from .tensors import (TensorOp, TensorConstructOp, PointwiseOp, TensorIndexOp, ShapeOp, TensorReduceOp, TensorSliceOp, TensorCloneOp)
 
 __all__ = [
     "TensorType",
@@ -11,5 +11,7 @@ __all__ = [
     "PointwiseOp",
     "TensorIndexOp",
     "ShapeOp",
+    "TensorSliceOp",
     "TensorReduceOp",
+    "TensorCloneOp"
 ]

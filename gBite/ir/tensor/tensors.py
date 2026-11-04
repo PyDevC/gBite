@@ -1,12 +1,13 @@
-from enum import Enum
+from enum import Enum, auto
 from typing import Any
 
 import torch
 
 class TensorType:
-    def __init__(self, dtype: torch.dtype, shape):
+    def __init__(self, shape, dtype: torch.dtype, name: str):
+        self.shape = list(shape) if isinstance(shape, (list, tuple)) else shape
         self.dtype = dtype
-        self.shape = shape
+        self.name = name
 
 class TensorView:
     def __init__(self, tensor: TensorType):
@@ -14,82 +15,119 @@ class TensorView:
 
 class TensorOp(Enum):
     # Pointwise ops
-    Add = 1
-    Sub = 2
-    Mul = 3
-    Div = 4
-    Pow = 5
-    LT = 6
-    GT = 7
-    LE = 8
-    GE = 9
-    EQ = 10
-    NE = 11
-    TanH = 12
+    Add = auto()
+    Sub = auto()
+    Mul = auto()
+    Div = auto()
+    Pow = auto()
+    LT = auto()
+    GT = auto()
+    LE = auto()
+    GE = auto()
+    EQ = auto()
+    NE = auto()
+    Tanh = auto()
 
     # Shape ops
-    View = 13
-    Reshape = 14
-    Flatten = 15
-    Squeeze = 16
-    UnSqueeze = 17
-    Transpose = 18
-    Premute = 19
-    Expand = 20
-    Repeat = 21
-    Slice = 22
+    View = auto()
+    Reshape = auto()
+    Flatten = auto()
+    Squeeze = auto()
+    UnSqueeze = auto()
+    Transpose = auto()
+    Permute = auto()
+    Expand = auto()
+    Repeat = auto()
+    Slice = auto()
+    BroadcastTo = auto()
 
     # Tensor Construction ops
-    Tensor = 23
-    Empty = 24
-    Zeros = 25
-    Ones = 26
-    Full = 27
-    Arange = 28
-    ToDtype = 30
+    Tensor = auto()
+    Empty = auto()
+    Zeros = auto()
+    Ones = auto()
+    Full = auto()
+    Arange = auto()
+    ToDtype = auto()
 
     # Tensor Index ops
-    Index = 31
-    IndexPut = 32
-    Gather = 33
-    Scatter = 34
-    ScatterAdd = 35
-    MaskedFill = 36
-    Where = 37
-    Cat = 38
-    Stack = 39
-    Split = 40
-    Chunk = 41
+    Index = auto()
+    IndexPut = auto()
+    Gather = auto()
+    Scatter = auto()
+    ScatterAdd = auto()
+    MaskedFill = auto()
+    Where = auto()
+    Cat = auto()
+    Stack = auto()
+    Split = auto()
+    Chunk = auto()
 
     # Tensor Reduce ops
-    Sum = 42
-    Mean = 43
-    Prod = 44
-    Max = 45
-    Min = 46
-    ArgMax = 47
-    ArgMin = 48
-    Var = 49
-    Std = 50
-    Any = 51
-    All = 52
+    Sum = auto()
+    Mean = auto()
+    Prod = auto()
+    Max = auto()
+    Min = auto()
+    ArgMax = auto()
+    ArgMin = auto()
+    Var = auto()
+    Std = auto()
+    Any = auto()
+    All = auto()
+
+    # Additional unary/binary pointwise ops
+    Neg = auto()
+    Exp = auto()
+    Log = auto()
+    Sqrt = auto()
+    Erf = auto()
+    Sigmoid = auto()
+    Relu = auto()
+    Gelu = auto()
+    Silu = auto()
+    Reciprocal = auto()
+    Abs = auto()
+    Cos = auto()
+    Sin = auto()
+    Rsqrt = auto()
+    FloorDiv = auto()
+    Softmax = auto()
+    LayerNorm = auto()
+    Embedding = auto()
+    Linear = auto()
+    Matmul = auto()
+    BatchMatmul = auto()
 
 class PointwiseOp:
-    def __init__(self, op: TensorOp, tensor: TensorType, other: Any=None, inplace=False):
+    def __init__(
+        self,
+        op: TensorOp,
+        tensor: Any = None,
+        other: Any = None,
+        inplace: bool = False,
+    ):
         self.op = op
         self.tensor = tensor
         self.other = other
         self.inplace = inplace
+        self.shape = None
+        self.dtype = None
 
 class ShapeOp:
-    def __init__(self, op: TensorOp, tensor: TensorType | TensorView):
+    def __init__(
+        self,
+        op: TensorOp,
+        tensor: TensorType | TensorView,
+        dim: int | None = None,
+        dims: tuple | None = None,
+        shape=None,
+    ):
         self.op = op
         self.tensor = tensor
-
-class TensorConstructOp:
-    def __init__(self, op: TensorOp, tensor_like: TensorType | None=None):
-        self.op = op
-        self.tensor_like = tensor_like
+        self.dim = dim
+        self.dims = dims
+        self.shape_arg = shape
 
 class TensorIndexOp:
     def __init__(self, op: TensorOp, tensors: TensorType | TensorView | list[TensorType] | list[TensorView]):
@@ -97,6 +135,23 @@ class TensorIndexOp:
         self.tensors = tensors
 
 class TensorReduceOp:
-    def __init__(self, op: TensorOp, tensor: TensorType):
+    def __init__(self, op: TensorOp, tensor: TensorType, dim=None, keepdim=False, dtype=None):
         self.op = op
         self.tensor = tensor
+        self.dim = dim
+        self.keepdim = keepdim
+        self.dtype = tensor.dtype if dtype is None else dtype
+
+class TensorSliceOp:
+    def __init__(self, tensor: TensorType, slice: tuple):
+        self.tensor = tensor
+        self.slice = slice
+
+class TensorCloneOp:
+    def __init__(self, tensor: TensorType):
+        self.tensor = tensor
+
+class TensorConstructOp:
+    def __init__(self, op: TensorOp, tensor_like: TensorType):
+        self.op = op
+        self.tensor_like = tensor_like

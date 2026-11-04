@@ -30,8 +30,23 @@ class LinearOp:
         self.weight = weight
 
 class EmbeddingOp:
-    def __init__(self, tensor: TensorType):
+    def __init__(
+        self,
+        tensor: TensorType,
+        weight: TensorType,
+        padding_idx: int | None = None,
+        max_norm: float | None = None,
+        norm_type: float = 2,
+        scale_grad_by_freq: bool = False,
+        sparse: bool = False
+    ):
         self.tensor = tensor
+        self.weight = weight
+        self.padding_idx = padding_idx
+        self.max_norm = max_norm
+        self.norm_type = norm_type
+        self.scale_grad_by_freq = scale_grad_by_freq
+        self.sparse = sparse
 
 class DropoutOp:
     def __init__(self, tensor: TensorType, p: float=0.0):

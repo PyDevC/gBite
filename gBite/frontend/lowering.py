@@ -18,7 +18,6 @@ def get_overloads(fn):
     for f in fn_list:
         if isinstance(f, torch._ops.OpOverloadPacket):
             for other_fn in f.op_overloads():
-                print(f.op_overloads())
                 if other_fn not in lowerings:
                     fn_list.append(other_fn)
 
@@ -65,36 +64,39 @@ def builtin_linear(x, weight):
 def matmul(x, y):
     return MatmulOp(x, y)
 
-@register_lowering(operator.getitem)
-def getitem(*args):
-    return operator.getitem(*args)
-
 @register_lowering(torch.nn.functional.dropout)
 def dropout(x, p):
     return DropoutOp(x, p)
 
 torch_nn_functional_ops = {
-    torch.nn.functional.embedding: EmbeddingOp,
     torch.nn.functional.dropout: DropoutOp,
     torch.nn.functional.softmax: SoftmaxOp,
 }
 
+@register_lowering(aten.embedding)
+def embedding(x, w, pad=None, norm=None, norm_type=2, scale=False, sparse=False):
+    return EmbeddingOp(x, w, pad, norm, norm_type, scale, sparse)
+
+@register_lowering(aten.slice)
+def slice(x, *args):
+    return TensorSliceOp(x, args)
+
 for torch_nn_func, ir_op in torch_nn_functional_ops.items():
     @register_lowering(torch_nn_func)
-    def _make_ir_op(x):
-        return ir_op(x)
+    def _make_ir_op(x, weight):
+        return ir_op(x, weight)
 
 pointwise_ops = {
-    operator.gt: TensorOp.GT,
-    operator.lt: TensorOp.LT,
-    operator.ge: TensorOp.GE,
-    operator.le: TensorOp.LE,
-    operator.eq: TensorOp.EQ,
-    operator.ne: TensorOp.NE,
-    operator.add: TensorOp.Add,
-    operator.sub: TensorOp.Sub,
-    operator.mul: TensorOp.Mul,
-    operator.truediv: TensorOp.Div,
+    aten.gt: TensorOp.GT,
+    aten.lt: TensorOp.LT,
+    aten.ge: TensorOp.GE,
+    aten.le: TensorOp.LE,
+    aten.eq: TensorOp.EQ,
+    aten.ne: TensorOp.NE,
+    aten.add: TensorOp.Add,
+    aten.sub: TensorOp.Sub,
+    aten.mul: TensorOp.Mul,
+    aten.div: TensorOp.Div,
     torch.pow: TensorOp.Pow,
     torch.tanh: TensorOp.TanH,
 }
@@ -103,3 +105,24 @@ for op, ir in pointwise_ops.items():
     @register_lowering(op)
     def _make_ir_op(x, a, op_enum=ir):
         return PointwiseOp(op_enum, x, a)
+
+reduce_ops = {
+    aten.mean: TensorOp.Mean
+}
+
+for op, ir in reduce_ops.items():
+    @register_lowering(op)
+    def _make_ir_op(x, dim, keepdim=False, dtype=None):
+        return TensorReduceOp(ir, x, dim, keepdim, dtype)
+
+@register_lowering(aten.unsqueeze)
+def unsqueeze(x, dim):
+    return ShapeOp(TensorOp.UnSqueeze, x, dim=dim)
+
+@register_lowering(aten.clone)
+def clone(x):
+    return x
+
+@register_lowering(aten.repeat)
+def repeat(x, shape):
+    return ShapeOp(TensorOp.Repeat, x, shape=shape) 
