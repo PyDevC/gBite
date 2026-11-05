@@ -89,6 +89,7 @@ class TensorOp(Enum):
     Index = auto()
     IndexPut = auto()
     Gather = auto()
+    EmbeddingLookup = auto()
     Scatter = auto()
     ScatterAdd = auto()
     MaskedFill = auto()
@@ -369,6 +370,65 @@ class PointwiseOp(_BaseTensorOp):
         raise NotImplementedError(f"PointwiseOp.forward not implemented for {op}")
 
 
+class TensorContractionOp(_BaseTensorOp):
+    """A Tensor IR contraction primitive.
+
+    ``Matmul`` follows ``torch.matmul`` broadcasting semantics. ``BatchMatmul``
+    follows the stricter ``torch.bmm`` contract used by ``BMatmulOp``.
+    """
+
+    def __init__(
+        self,
+        op: TensorOp = TensorOp.Matmul,
+        left: Any = None,
+        right: Any = None,
+        **kwargs: Any,
+    ):
+        if op not in (TensorOp.Matmul, TensorOp.BatchMatmul):
+            raise ValueError(f"Unsupported contraction kind {op!r}")
+        self.op = op
+        self.left = left
+        self.right = right
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+    def infer_output_meta(self, operands: list[Any], attrs: dict[str, Any]) -> list[Meta]:
+        if len(operands) < 2:
+            raise ValueError("Contraction requires two operands")
+        left, right = operands[0], operands[1]
+        if left.dtype != right.dtype:
+            raise ValueError(
+                f"Contraction operands have different dtypes: "
+                f"{left.dtype} and {right.dtype}"
+            )
+
+        if self.op == TensorOp.BatchMatmul:
+            left_shape = _as_tuple(left.shape)
+            right_shape = _as_tuple(right.shape)
+            if len(left_shape) != 3 or len(right_shape) != 3:
+                raise ValueError(
+                    f"bmm requires rank-3 operands, got {left_shape} and {right_shape}"
+                )
+            if left_shape[0] != right_shape[0]:
+                raise ValueError(
+                    f"bmm batch mismatch: {left_shape[0]} != {right_shape[0]}"
+                )
+            if left_shape[2] != right_shape[1]:
+                raise ValueError(
+                    f"bmm contraction mismatch: {left_shape[2]} != {right_shape[1]}"
+                )
+            output = (left_shape[0], left_shape[1], right_shape[2])
+        else:
+            _, output, _ = check_matmul_shapes(left.shape, right.shape)
+
+        return [meta_from_shape_dtype(output, left.dtype, left.device)]
+
+    def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
+        if self.op == TensorOp.BatchMatmul:
+            return torch.bmm(arrays[0], arrays[1])
+        return torch.matmul(arrays[0], arrays[1])
+
+
 class ShapeOp(_BaseTensorOp):
     def __init__(self, op: TensorOp, tensor: Any = None, **kwargs: Any):
         self.op = op
@@ -618,6 +678,21 @@ class TensorIndexOp(_BaseTensorOp):
             return [_cat_meta(operands, attrs)]
         if op == TensorOp.Stack:
             return [_stack_meta(operands, attrs)]
+        if op == TensorOp.EmbeddingLookup:
+            if len(operands) < 2:
+                raise ValueError("EmbeddingLookup requires indices and weight")
+            indices, weight = operands[0], operands[1]
+            weight_shape = _as_tuple(weight.shape)
+            if len(weight_shape) != 2:
+                raise ValueError(
+                    f"EmbeddingLookup weight must be rank 2, got {weight_shape}"
+                )
+            if indices.dtype not in (torch.int32, torch.int64):
+                raise ValueError(
+                    f"EmbeddingLookup indices must be integer, got {indices.dtype}"
+                )
+            output = _as_tuple(indices.shape) + (weight_shape[1],)
+            return [meta_from_shape_dtype(output, weight.dtype, weight.device)]
 
         first = operands[0]
         shape = _as_tuple(first.shape)
@@ -716,6 +791,21 @@ class TensorIndexOp(_BaseTensorOp):
         if op == TensorOp.Gather:
             dim = _dim_from_attrs(attrs, default=0)
             return torch.gather(arrays[0], dim, arrays[1])
+        if op == TensorOp.EmbeddingLookup:
+            return torch.nn.functional.embedding(
+                arrays[0],
+                arrays[1],
+                padding_idx=attrs.get(
+                    "padding_idx", getattr(self, "padding_idx", None)
+                ),
+                max_norm=attrs.get("max_norm", getattr(self, "max_norm", None)),
+                norm_type=attrs.get("norm_type", getattr(self, "norm_type", 2.0)),
+                scale_grad_by_freq=attrs.get(
+                    "scale_grad_by_freq",
+                    getattr(self, "scale_grad_by_freq", False),
+                ),
+                sparse=attrs.get("sparse", getattr(self, "sparse", False)),
+            )
         if op == TensorOp.Where:
             return torch.where(arrays[0].bool(), arrays[1], arrays[2])
         if op in (TensorOp.Scatter, TensorOp.ScatterAdd):

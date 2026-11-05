@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 
 from gBite.graph import Meta
+from gBite.ir.tensor import (
+    PointwiseOp,
+    ShapeOp,
+    TensorContractionOp,
+    TensorIndexOp,
+    TensorOp,
+    TensorReduceOp,
+)
 from gBite.ir.tensor.common import (
     _as_tuple,
     check_matmul_shapes,
@@ -16,17 +25,75 @@ from gBite.ir.tensor.common import (
 )
 
 
+@dataclass(frozen=True)
+class OperandRef:
+    """Reference one of the compute node's original operands by position."""
+
+    index: int
+
+
+@dataclass(frozen=True)
+class ResultRef:
+    """Reference an output slot produced by an earlier decomposition step."""
+
+    step: int
+    slot: int = 0
+
+
+@dataclass(frozen=True)
+class DecompositionStep:
+    """One primitive node in a decomposition recipe.
+
+    ``operands`` contains :class:`OperandRef` and :class:`ResultRef` entries.
+    The decomposition pass resolves them against the original node and the
+    values produced by earlier steps.
+    """
+
+    op: Any
+    operands: tuple[Any, ...] = ()
+    attrs: dict[str, Any] = field(default_factory=dict)
+    output_names: str | tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class Decomposition:
+    """A deterministic primitive subgraph and its replacement outputs.
+
+    ``results`` is aligned with the semantic output slots of the original op,
+    in their original order. It is not aligned with ``Node.outputs`` after a
+    dead-slot prune; the pass maps each surviving output to its recorded
+    :attr:`gBite.graph.Node.output_indices` entry.
+    """
+
+    steps: tuple[DecompositionStep, ...]
+    results: tuple[Any, ...]
+
+
 class _BaseComputeOp:
+    # Marker used by the decomposition pass: every semantic op is a compute
+    # op, and the pass must not let one through silently.
+    is_compute_op = True
+
     def infer_output_meta(self, operands: list[Any], attrs: dict[str, Any]) -> list[Meta]:
         raise NotImplementedError
 
     def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
         raise NotImplementedError
 
-    def decompose(self, shape_env: Any = None) -> list[Any]:
-        return []
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition | None:
+        """Return the primitive replacement, or ``None`` to retain the op.
+
+        A ``None`` result is only legal when the op carries an explicit
+        ``retain = True`` marker; the pass rejects silent retention.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no decomposition")
 
     def schedule(self, target: Any = None, shape_env: Any = None) -> Any:
+        """Direct scheduling hook; explicit no-op until Block IR exists."""
         return None
 
     def can_fuse(self, producer_or_consumer: Any = None, shape_env: Any = None) -> bool:
@@ -60,6 +127,24 @@ def _matmul_dtype(left: Any, right: Any) -> torch.dtype:
             f"Matmul operands have different dtypes: {left.dtype} and {right.dtype}"
         )
     return left.dtype
+
+
+def _operand_dtype(
+    operands: list[Any] | None, index: int, fallback: Any
+) -> torch.dtype | None:
+    """Read an operand dtype from the graph view, falling back to the op field."""
+    if operands is not None and index < len(operands):
+        dtype = getattr(operands[index], "dtype", None)
+        if dtype is not None:
+            return dtype
+    return getattr(fallback, "dtype", None)
+
+
+def _accumulation_dtype(dtype: torch.dtype | None) -> torch.dtype | None:
+    """Reduction accumulation dtype for softmax and layer norm."""
+    if dtype in (torch.float16, torch.bfloat16):
+        return torch.float32
+    return dtype
 
 
 class SoftmaxOp(_BaseComputeOp):
@@ -100,6 +185,67 @@ class SoftmaxOp(_BaseComputeOp):
         dtype = self._dtype(attrs, first.dtype)
         return torch.softmax(first, dim=dim, dtype=dtype)
 
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        dim = self.dims if self.dims is not None else -1
+        input_dtype = _operand_dtype(operands, 0, self.tensor)
+        requested = self.dtype if isinstance(self.dtype, torch.dtype) else None
+
+        if requested is not None:
+            compute_dtype = requested
+            output_dtype = requested
+        else:
+            compute_dtype = _accumulation_dtype(input_dtype)
+            output_dtype = input_dtype
+
+        steps: list[DecompositionStep] = []
+        current: Any = OperandRef(0)
+        if compute_dtype is not None and compute_dtype != input_dtype:
+            steps.append(
+                DecompositionStep(
+                    ShapeOp(TensorOp.ToDtype, dtype=compute_dtype), (current,)
+                )
+            )
+            current = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                TensorReduceOp(TensorOp.Max, dim=dim, keepdim=True), (current,)
+            )
+        )
+        maximum = ResultRef(len(steps) - 1, 0)
+
+        steps.append(DecompositionStep(PointwiseOp(TensorOp.Sub), (current, maximum)))
+        shifted = ResultRef(len(steps) - 1, 0)
+
+        steps.append(DecompositionStep(PointwiseOp(TensorOp.Exp), (shifted,)))
+        exponent = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                TensorReduceOp(TensorOp.Sum, dim=dim, keepdim=True), (exponent,)
+            )
+        )
+        total = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(PointwiseOp(TensorOp.Div), (exponent, total))
+        )
+        result = ResultRef(len(steps) - 1, 0)
+
+        if output_dtype is not None and output_dtype != compute_dtype:
+            steps.append(
+                DecompositionStep(
+                    ShapeOp(TensorOp.ToDtype, dtype=output_dtype), (result,)
+                )
+            )
+            result = ResultRef(len(steps) - 1, 0)
+
+        return Decomposition(tuple(steps), (result,))
+
 
 class MatmulOp(_BaseComputeOp):
     def __init__(self, x_tensor: Any = None, y_tensor: Any = None, **kwargs: Any):
@@ -121,6 +267,21 @@ class MatmulOp(_BaseComputeOp):
 
     def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
         return torch.matmul(arrays[0], arrays[1])
+
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        return Decomposition(
+            (
+                DecompositionStep(
+                    TensorContractionOp(TensorOp.Matmul),
+                    (OperandRef(0), OperandRef(1)),
+                ),
+            ),
+            (ResultRef(0, 0),),
+        )
 
 
 class BMatmulOp(_BaseComputeOp):
@@ -160,6 +321,21 @@ class BMatmulOp(_BaseComputeOp):
     def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
         return torch.bmm(arrays[0], arrays[1])
 
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        return Decomposition(
+            (
+                DecompositionStep(
+                    TensorContractionOp(TensorOp.BatchMatmul),
+                    (OperandRef(0), OperandRef(1)),
+                ),
+            ),
+            (ResultRef(0, 0),),
+        )
+
 
 class BatchedMatmulOp(BMatmulOp):
     """Broadcasting batched matmul (``torch.matmul`` semantics)."""
@@ -177,6 +353,21 @@ class BatchedMatmulOp(BMatmulOp):
 
     def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
         return torch.matmul(arrays[0], arrays[1])
+
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        return Decomposition(
+            (
+                DecompositionStep(
+                    TensorContractionOp(TensorOp.Matmul),
+                    (OperandRef(0), OperandRef(1)),
+                ),
+            ),
+            (ResultRef(0, 0),),
+        )
 
 
 class LinearOp(_BaseComputeOp):
@@ -224,6 +415,37 @@ class LinearOp(_BaseComputeOp):
     def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
         bias = arrays[2] if len(arrays) >= 3 else None
         return torch.nn.functional.linear(arrays[0], arrays[1], bias)
+
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        if self.weight is None:
+            raise ValueError("Linear decomposition requires a weight operand")
+
+        steps: list[DecompositionStep] = [
+            DecompositionStep(
+                ShapeOp(TensorOp.Transpose, dim0=0, dim1=1), (OperandRef(1),)
+            ),
+            DecompositionStep(
+                TensorContractionOp(
+                    TensorOp.Matmul, transposed_weight="view"
+                ),
+                (OperandRef(0), ResultRef(0, 0)),
+            ),
+        ]
+        result: Any = ResultRef(1, 0)
+
+        if self.bias is not None:
+            steps.append(
+                DecompositionStep(
+                    PointwiseOp(TensorOp.Add), (result, OperandRef(2))
+                )
+            )
+            result = ResultRef(len(steps) - 1, 0)
+
+        return Decomposition(tuple(steps), (result,))
 
 
 class LayerNormOp(_BaseComputeOp):
@@ -337,6 +559,105 @@ class LayerNormOp(_BaseComputeOp):
             arrays[0], tuple(normalized), weight, bias, self.eps
         )
 
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        normalized = tuple(_as_tuple(self.normalized_shape))
+        if not normalized:
+            raise ValueError("LayerNorm requires a non-empty normalized_shape")
+        dims = tuple(range(-len(normalized), 0))
+
+        input_dtype = _operand_dtype(operands, 0, self.tensor)
+        stats_dtype = _accumulation_dtype(input_dtype)
+
+        weight_index = 1 if self.weight is not None else None
+        bias_index = (
+            (weight_index + 1 if weight_index is not None else 1)
+            if self.bias is not None
+            else None
+        )
+
+        steps: list[DecompositionStep] = []
+        current: Any = OperandRef(0)
+        if stats_dtype is not None and stats_dtype != input_dtype:
+            steps.append(
+                DecompositionStep(
+                    ShapeOp(TensorOp.ToDtype, dtype=stats_dtype), (current,)
+                )
+            )
+            current = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                TensorReduceOp(TensorOp.Mean, dim=dims, keepdim=True), (current,)
+            )
+        )
+        mean = ResultRef(len(steps) - 1, 0)
+
+        steps.append(DecompositionStep(PointwiseOp(TensorOp.Sub), (current, mean)))
+        centered = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(PointwiseOp(TensorOp.Mul), (centered, centered))
+        )
+        squared = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                TensorReduceOp(TensorOp.Mean, dim=dims, keepdim=True), (squared,)
+            )
+        )
+        variance = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                PointwiseOp(TensorOp.Add, other=float(self.eps)), (variance,)
+            )
+        )
+        stabilized = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(PointwiseOp(TensorOp.Rsqrt), (stabilized,))
+        )
+        rstd = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(PointwiseOp(TensorOp.Mul), (centered, rstd))
+        )
+        result: Any = ResultRef(len(steps) - 1, 0)
+
+        if stats_dtype is not None and stats_dtype != input_dtype:
+            steps.append(
+                DecompositionStep(
+                    ShapeOp(TensorOp.ToDtype, dtype=input_dtype), (result,)
+                )
+            )
+            result = ResultRef(len(steps) - 1, 0)
+
+        if weight_index is not None:
+            steps.append(
+                DecompositionStep(
+                    PointwiseOp(TensorOp.Mul), (result, OperandRef(weight_index))
+                )
+            )
+            result = ResultRef(len(steps) - 1, 0)
+
+        if bias_index is not None:
+            steps.append(
+                DecompositionStep(
+                    PointwiseOp(TensorOp.Add), (result, OperandRef(bias_index))
+                )
+            )
+            result = ResultRef(len(steps) - 1, 0)
+
+        results: tuple[Any, ...] = (result,)
+        if self.return_stats:
+            results = (result, mean, rstd)
+
+        return Decomposition(tuple(steps), results)
+
 
 class EmbeddingOp(_BaseComputeOp):
     def __init__(
@@ -383,6 +704,24 @@ class EmbeddingOp(_BaseComputeOp):
             norm_type=self.norm_type,
             scale_grad_by_freq=self.scale_grad_by_freq,
             sparse=self.sparse,
+        )
+
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        lookup = TensorIndexOp(
+            TensorOp.EmbeddingLookup,
+            padding_idx=self.padding_idx,
+            max_norm=self.max_norm,
+            norm_type=self.norm_type,
+            scale_grad_by_freq=self.scale_grad_by_freq,
+            sparse=self.sparse,
+        )
+        return Decomposition(
+            (DecompositionStep(lookup, (OperandRef(0), OperandRef(1))),),
+            (ResultRef(0, 0),),
         )
 
 

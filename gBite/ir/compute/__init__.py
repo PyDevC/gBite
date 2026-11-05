@@ -2,15 +2,23 @@ from .compute import (
     BatchNormOp,
     BatchedMatmulOp,
     BMatmulOp,
+    Decomposition,
+    DecompositionStep,
     DropoutOp,
     EmbeddingOp,
     LayerNormOp,
     LinearOp,
     MatmulOp,
+    OperandRef,
+    ResultRef,
     SoftmaxOp,
 )
 
 __all__ = [
+    "Decomposition",
+    "DecompositionStep",
+    "OperandRef",
+    "ResultRef",
     "SoftmaxOp",
     "MatmulOp",
     "BatchNormOp",

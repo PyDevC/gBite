@@ -74,9 +74,26 @@ class Value:
 
 
 class Node:
-    """An operation with ordered operands and one or more output values."""
+    """An operation with ordered operands and one or more output values.
 
-    __slots__ = ("id", "op", "operands", "attrs", "outputs", "provenance", "name")
+    ``output_indices`` records the semantic output slot of each entry in
+    ``outputs``. They are equal to the positions at construction and stay
+    attached to the surviving values when :meth:`Graph.prune_dead_outputs`
+    drops an unused slot. Rewrites that need the original semantic result
+    positions (decomposition of multi-output ops) can therefore still find
+    them after pruning.
+    """
+
+    __slots__ = (
+        "id",
+        "op",
+        "operands",
+        "attrs",
+        "outputs",
+        "output_indices",
+        "provenance",
+        "name",
+    )
 
     def __init__(
         self,
@@ -88,12 +105,24 @@ class Node:
         *,
         provenance: Any = None,
         name: str | None = None,
+        output_indices: Iterable[int] | None = None,
     ) -> None:
         self.id = node_id
         self.op = op
         self.operands = operands
         self.attrs = attrs
         self.outputs = outputs
+        self.output_indices = (
+            list(range(len(outputs)))
+            if output_indices is None
+            else list(output_indices)
+        )
+        if len(self.output_indices) != len(outputs):
+            raise GraphError(
+                f"Node {name or type(op).__name__} has "
+                f"{len(outputs)} output(s) but {len(self.output_indices)} "
+                "output index/indices"
+            )
         self.provenance = provenance
         self.name = name or f"{type(op).__name__}#{node_id}"
 
@@ -318,6 +347,15 @@ class Graph:
             raise GraphError("Graph contains a cycle")
         return ordered
 
+    def reorder_topologically(self) -> None:
+        """Sort the node list into dependency order in place.
+
+        Rewriting passes append replacement nodes after the consumers that
+        already exist. Sorting restores the invariant that ``nodes`` is in
+        dependency order without changing value identity or metadata.
+        """
+        self._nodes[:] = self.topological_sort()
+
     def live_values_at(self, point: Node | int) -> list[Value]:
         """Values live immediately before executing ``point``.
 
@@ -428,17 +466,20 @@ class Graph:
                 continue
 
             kept: list[Value] = []
+            kept_indices: list[int] = []
             dropped: list[Value] = []
-            for output in node.outputs:
+            for index, output in enumerate(node.outputs):
                 if not output.users and output.id not in output_ids:
                     dropped.append(output)
                 else:
                     kept.append(output)
+                    kept_indices.append(node.output_indices[index])
 
             if not kept:
                 continue
 
             node.outputs = kept
+            node.output_indices = kept_indices
             for output in dropped:
                 self._values.pop(output.id, None)
                 self._names.pop(output.name, None)
