@@ -1,15 +1,50 @@
-from typing import Callable
-from torch._dynamo import register_backend
+from typing import Any, Callable
 
 import torch
+from torch._dynamo import register_backend
 
 __all__ = [
     "bite_compile"
 ]
 
-@register_backend
-def bite_compile(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor], **kwargs) -> Callable:
-    from gBite.frontend import compile_trace
 
-    compiled = compile_trace(gm, example_inputs, kwargs=kwargs)
+@register_backend
+def bite_compile(
+    gm: torch.fx.GraphModule,
+    example_inputs: list[torch.Tensor],
+    **kwargs: Any,
+) -> Callable:
+    """Compile entry point.
+
+    The codegen/wrapper stage does not exist yet, so this always returns the
+    original runnable ``GraphModule``. While the pipeline is incomplete the
+    default is diagnostic mode: lowering still runs, but a lowering failure is
+    attached to the module instead of aborting execution.
+
+    Pass ``diagnostic=False`` (and optionally ``strict=True``) to make lowering
+    failures propagate.
+    """
+    from gBite.frontend import compile_trace
+    from gBite.frontend.errors import LoweringError
+    from gBite.graph import GraphError
+
+    diagnostic = bool(kwargs.pop("diagnostic", True))
+    strict = bool(kwargs.pop("strict", not diagnostic))
+
+    try:
+        graph = compile_trace(
+            gm,
+            example_inputs,
+            strict=strict,
+            diagnostic=diagnostic,
+        )
+    except (LoweringError, GraphError) as exc:
+        if not diagnostic:
+            raise
+        gm._gbite_graph = None
+        gm._gbite_error = exc
+        return gm
+
+    gm._gbite_graph = graph
+    gm._gbite_error = None
     return gm
