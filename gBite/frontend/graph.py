@@ -18,7 +18,7 @@ from typing_extensions import override
 import torch
 from torch.fx.node import Argument, Target
 
-from gBite.graph import Graph, Meta, Value
+from gBite.graph import Graph, GraphError, Meta, Value
 from gBite.ir import TensorIndexOp, TensorOp
 
 from .errors import LoweringError
@@ -411,19 +411,67 @@ class FxGraphLowering(torch.fx.Interpreter):
         operands = tuple(
             operand for operand in lowered.operands if isinstance(operand, Value)
         )
-        metas, estimated = self._output_metas(operands)
         attrs = dict(lowered.attrs)
-        if estimated:
-            attrs["meta_estimated"] = True
-        output_meta: Meta | list[Meta]
-        output_meta = metas[0] if len(metas) == 1 else metas
-        return self.ir_graph.add_node(
-            lowered.op,
-            operands,
-            attrs,
-            output_meta=output_meta,
-            provenance=FxProvenance.from_node(self.current_node),
-        )
+        try:
+            outputs = self.ir_graph.add_node(
+                lowered.op,
+                operands,
+                attrs,
+                provenance=FxProvenance.from_node(self.current_node),
+            )
+        except GraphError as exc:
+            raise LoweringError(
+                f"Shape inference failed for {target!r}: {exc}",
+                node=self.current_node,
+                target=target,
+                operands=operands,
+            ) from exc
+
+        inferred = outputs if isinstance(outputs, tuple) else (outputs,)
+        fx_metas = None
+        if self.current_node is not None:
+            fx_metas = _metas_from_value(self.current_node.meta.get("val"))
+        if fx_metas is not None:
+            self._validate_output_meta(target, inferred, fx_metas, operands)
+        return outputs
+
+    def _validate_output_meta(
+        self,
+        target: Any,
+        outputs: tuple[Value, ...],
+        fx_metas: list[Meta],
+        operands: tuple[Value, ...],
+    ) -> None:
+        """Check inferred metadata against FX meta, which is only a hint.
+
+        Inference is the source of truth; FX metadata is the validation oracle.
+        A disagreement is a lowering bug and must fail at the responsible node.
+        """
+        if len(outputs) != len(fx_metas):
+            raise LoweringError(
+                f"Shape inference produced {len(outputs)} output(s) for "
+                f"{target!r}, but FX metadata has {len(fx_metas)}",
+                node=self.current_node,
+                target=target,
+                operands=operands,
+            )
+        for index, (value, expected) in enumerate(zip(outputs, fx_metas)):
+            if not _shape_matches(value.shape, expected.shape):
+                raise LoweringError(
+                    f"Inferred shape {value.shape} for output {index} of "
+                    f"{target!r} does not match FX shape {expected.shape}",
+                    node=self.current_node,
+                    target=target,
+                    operands=operands,
+                )
+            if value.dtype != expected.dtype:
+                raise LoweringError(
+                    f"Inferred dtype {value.dtype} for output {index} of "
+                    f"{target!r} does not match FX dtype {expected.dtype}",
+                    node=self.current_node,
+                    target=target,
+                    operands=operands,
+                )
 
     def _fallback_or_raise(
         self,
@@ -505,23 +553,6 @@ class FxGraphLowering(torch.fx.Interpreter):
     # ------------------------------------------------------------------
     # Metadata and naming
     # ------------------------------------------------------------------
-    def _output_metas(self, operands: tuple[Value, ...]) -> tuple[list[Meta], bool]:
-        meta_val = None
-        if self.current_node is not None:
-            meta_val = self.current_node.meta.get("val")
-        metas = _metas_from_value(meta_val)
-        if metas:
-            return metas, False
-
-        for operand in operands:
-            return [operand.meta], True
-
-        raise LoweringError(
-            "Cannot infer output metadata and no tensor operand is available",
-            node=self.current_node,
-            target=getattr(self.current_node, "target", None),
-        )
-
     def _current_meta_value(self, fallback: Any) -> Any:
         if self.current_node is not None:
             value = self.current_node.meta.get("val")
@@ -846,6 +877,23 @@ def _tensor_metas_from_value(value: Any) -> list[Meta] | None:
         ]
         return metas or None
     return None
+
+
+def _shape_matches(inferred: Any, expected: Any) -> bool:
+    """Compare concrete dimensions, tolerating symbolic FX dimensions."""
+    inferred_tuple = tuple(inferred)
+    expected_tuple = tuple(expected)
+    if len(inferred_tuple) != len(expected_tuple):
+        return False
+    for actual_dim, expected_dim in zip(inferred_tuple, expected_tuple):
+        if _is_concrete_dim(actual_dim) and _is_concrete_dim(expected_dim):
+            if actual_dim != expected_dim:
+                return False
+    return True
+
+
+def _is_concrete_dim(dim: Any) -> bool:
+    return isinstance(dim, int) and not isinstance(dim, bool)
 
 
 def _metas_from_value(value: Any) -> list[Meta] | None:

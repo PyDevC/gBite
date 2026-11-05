@@ -22,13 +22,14 @@ def _annotate(node, value):
 def make_pointwise_gm():
     graph = torch.fx.Graph()
     x = _annotate(graph.placeholder("x"), _empty((2, 3)))
-    weight = _annotate(graph.get_attr("weight"), _empty((3, 3)))
+    # ``(2, 3) + (1, 3)`` is a legal broadcast; ``(2, 3) + (3, 3)`` is not.
+    weight = _annotate(graph.get_attr("weight"), _empty((1, 3)))
     added = _annotate(graph.call_function(torch.add, (x, weight)), _empty((2, 3)))
     out = _annotate(graph.call_function(torch.relu, (added,)), _empty((2, 3)))
     graph.output(out)
 
     root = torch.nn.Module()
-    root.register_buffer("weight", _empty((3, 3)))
+    root.register_buffer("weight", _empty((1, 3)))
     return torch.fx.GraphModule(root, graph)
 
 
