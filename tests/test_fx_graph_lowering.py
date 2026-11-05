@@ -61,10 +61,10 @@ def make_fallback_chain_gm():
     signed = _annotate(
         graph.call_function(torch.sign, (x,)), _empty((2, 3))
     )
-    cosine = _annotate(
-        graph.call_function(torch.cos, (signed,)), _empty((2, 3))
+    arccos = _annotate(
+        graph.call_function(torch.acos, (signed,)), _empty((2, 3))
     )
-    out = _annotate(graph.call_function(torch.relu, (cosine,)), _empty((2, 3)))
+    out = _annotate(graph.call_function(torch.relu, (arccos,)), _empty((2, 3)))
     graph.output(out)
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
@@ -188,7 +188,7 @@ class TestFxGraphLowering(TestCase):
             FxGraphLowering(gm, [_empty((2, 3))]).run()
         self.assertIn("sign", str(ctx.exception))
         self.assertIn("operands=", str(ctx.exception))
-        self.assertIn("x(2, 3)", str(ctx.exception).replace(" ", ""))
+        self.assertIn("x(2,3)", str(ctx.exception).replace(" ", ""))
 
     def test_non_strict_mode_inserts_a_fallback_node(self):
         gm = make_unsupported_gm()
@@ -243,8 +243,8 @@ class TestFallbackRegions(TestCase):
 
         x = torch.tensor([[1.0, -2.0, 0.0], [3.0, 0.0, -4.0]])
         (result,) = fallback.op.run(x)
-        expected = torch.cos(torch.sign(x))
-        self.assertTrue(torch.equal(result, expected))
+        expected = torch.acos(torch.sign(x))
+        self.assertTrue(torch.allclose(result, expected))
 
     def test_report_counts_fallback_regions(self):
         from gBite.frontend.debug import format_report

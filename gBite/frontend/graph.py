@@ -143,6 +143,9 @@ class FxGraphLowering(torch.fx.Interpreter):
                 f"Failed to lower {self.current_node.name!r}: {exc}",
                 node=self.current_node,
                 target=self.current_node.target,
+                operands=_collect_values(
+                    (self.current_node.args, self.current_node.kwargs)
+                ),
             ) from exc
 
     # ------------------------------------------------------------------
@@ -320,6 +323,7 @@ class FxGraphLowering(torch.fx.Interpreter):
                 f"Lowering {target!r} failed: {exc}",
                 node=self.current_node,
                 target=target,
+                operands=_collect_values((args, kwargs)),
             ) from exc
 
         if not isinstance(lowered, LoweredOp):
