@@ -406,13 +406,55 @@ class Graph:
             and value.id not in output_ids
         ]
 
+    def prune_dead_outputs(self) -> list[Value]:
+        """Drop dead output slots from otherwise live multi-output nodes.
+
+        A lowered FX node may produce more values than the program consumes
+        (for example, the indices of ``max(dim=...)``). Those unused slots are
+        dead SSA values even though the node itself is live. Pruning them keeps
+        the graph free of dead values without deleting live computation.
+
+        Nodes whose *every* output is dead are left intact; ``dead_nodes()``
+        and ``remove_dead_nodes()`` remove those as a unit, which preserves the
+        operation and its attributes for diagnostics.
+
+        Returns the values that were removed, in node/output order.
+        """
+        output_ids = {value.id for value in self.outputs}
+        pruned: list[Value] = []
+
+        for node in self._nodes:
+            if not node.outputs:
+                continue
+
+            kept: list[Value] = []
+            dropped: list[Value] = []
+            for output in node.outputs:
+                if not output.users and output.id not in output_ids:
+                    dropped.append(output)
+                else:
+                    kept.append(output)
+
+            if not kept:
+                continue
+
+            node.outputs = kept
+            for output in dropped:
+                self._values.pop(output.id, None)
+                self._names.pop(output.name, None)
+                output.producer = None
+                pruned.append(output)
+
+        return pruned
+
     def dead_nodes(self) -> list[Node]:
         """Nodes whose every output is dead."""
         dead_ids = {value.id for value in self.dead_values()}
         return [
             node
             for node in self._nodes
-            if node.outputs and all(output.id in dead_ids for output in node.outputs)
+            if not node.outputs
+            or all(output.id in dead_ids for output in node.outputs)
         ]
 
     def remove_dead_nodes(self) -> list[Node]:

@@ -310,6 +310,34 @@ class TestGraph(TestCase):
             graph.verify()
         graph.verify(allow_dead=True)
 
+    def test_prune_dead_outputs_keeps_a_live_multi_output_node(self):
+        graph = Graph()
+        x = graph.add_input("x", (4,), torch.float32, device="cpu")
+        value, count = graph.add_node(
+            MultiOp(), [x], output_names=("value", "count")
+        )
+        graph.set_outputs([value])
+
+        pruned = graph.prune_dead_outputs()
+        graph.verify()
+
+        self.assertEqual(pruned, [count])
+        self.assertEqual(graph.nodes[0].outputs, [value])
+        self.assertIsNone(count.producer)
+
+    def test_prune_dead_outputs_leaves_fully_dead_nodes_to_removal(self):
+        graph = Graph()
+        x = graph.add_input("x", (4,), torch.float32, device="cpu")
+        graph.add_node(MultiOp(), [x])
+        graph.set_outputs([])
+
+        self.assertEqual(graph.prune_dead_outputs(), [])
+        self.assertEqual(len(graph), 1)
+
+        graph.remove_dead_nodes()
+        graph.verify()
+        self.assertEqual(len(graph), 0)
+
     def test_remove_dead_nodes_reaches_a_fixed_point(self):
         graph = Graph()
         x = graph.add_input("x", (2,), torch.float32, device="cpu")
