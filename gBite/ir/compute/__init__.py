@@ -1,12 +1,13 @@
 from .compute import (
-    SoftmaxOp,
-    MatmulOp,
     BatchNormOp,
-    LayerNormOp,
+    BatchedMatmulOp,
     BMatmulOp,
-    LinearOp,
-    EmbeddingOp,
     DropoutOp,
+    EmbeddingOp,
+    LayerNormOp,
+    LinearOp,
+    MatmulOp,
+    SoftmaxOp,
 )
 
 __all__ = [
@@ -15,6 +16,7 @@ __all__ = [
     "BatchNormOp",
     "LayerNormOp",
     "BMatmulOp",
+    "BatchedMatmulOp",
     "LinearOp",
     "EmbeddingOp",
     "DropoutOp",
