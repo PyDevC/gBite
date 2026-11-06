@@ -258,7 +258,7 @@ class LoopInterpreter:
         if isinstance(value, BinaryOp):
             return _binary(value.op, self._eval(value.left), self._eval(value.right))
         if isinstance(value, UnaryOp):
-            return _unary(value.op, self._eval(value.operand))
+            return _unary(value.op, self._eval(value.operand), value.dtype)
         if isinstance(value, Select):
             condition = self._eval(value.condition)
             if torch.is_tensor(condition) and condition.numel() != 1:
@@ -333,7 +333,7 @@ class LoopInterpreter:
             values = ()
         else:
             values = (self._eval(index),)
-        return tuple(int(item) if isinstance(item, bool) else item for item in values)
+        return tuple(_index_component(item) for item in values)
 
     def _allocate(self, buffer: Any) -> torch.Tensor:
         shape = tuple(self._resolve_dim(dim) for dim in buffer.shape)
@@ -400,6 +400,15 @@ def _as_tensor(value: Any) -> torch.Tensor:
     return torch.as_tensor(value)
 
 
+def _index_component(value: Any) -> Any:
+    """Normalize a scalar index component to a Python int when possible."""
+    if isinstance(value, bool):
+        return int(value)
+    if torch.is_tensor(value) and value.ndim == 0:
+        return int(value.item())
+    return value
+
+
 def _scalar_bool(value: Any) -> bool:
     if torch.is_tensor(value):
         if value.numel() != 1:
@@ -460,7 +469,13 @@ def _binary(op: str, left: Any, right: Any) -> Any:
     raise NotImplementedError(f"Unsupported binary op {op!r}")
 
 
-def _unary(op: str, operand: Any) -> Any:
+def _unary(op: str, operand: Any, dtype: Any = None) -> Any:
+    if op == "cast":
+        if dtype is None:
+            return operand
+        if torch.is_tensor(operand):
+            return operand.to(dtype)
+        return torch.as_tensor(operand).to(dtype).item()
     if op == "neg":
         return -operand
     if op == "abs":
@@ -473,12 +488,26 @@ def _unary(op: str, operand: Any) -> Any:
         return torch.sqrt(operand)
     if op == "rsqrt":
         return torch.rsqrt(operand)
+    if op == "erf":
+        return torch.erf(operand)
     if op == "tanh":
         return torch.tanh(operand)
     if op == "sigmoid":
         return torch.sigmoid(operand)
     if op == "relu":
         return torch.relu(operand)
+    if op == "silu":
+        return torch.nn.functional.silu(operand)
+    if op == "gelu":
+        return torch.nn.functional.gelu(operand)
+    if op == "gelu_tanh":
+        return torch.nn.functional.gelu(operand, approximate="tanh")
+    if op == "cos":
+        return torch.cos(operand)
+    if op == "sin":
+        return torch.sin(operand)
+    if op == "reciprocal":
+        return torch.reciprocal(operand)
     if op == "not":
         return torch.logical_not(operand) if torch.is_tensor(operand) else not operand
     raise NotImplementedError(f"Unsupported unary op {op!r}")

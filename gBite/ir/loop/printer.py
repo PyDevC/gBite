@@ -70,7 +70,8 @@ def expr_to_text(value: Any) -> str:
         symbol = _BINARY_SYMBOLS.get(value.op, value.op)
         return f"({expr_to_text(value.left)} {symbol} {expr_to_text(value.right)})"
     if isinstance(value, UnaryOp):
-        return f"{value.op}({expr_to_text(value.operand)})"
+        suffix = f"<{value.dtype}>" if value.dtype is not None else ""
+        return f"{value.op}{suffix}({expr_to_text(value.operand)})"
     if isinstance(value, Select):
         return (
             f"select({expr_to_text(value.condition)}, "

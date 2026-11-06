@@ -25,6 +25,15 @@ from .ir import (
     Var,
     While,
 )
+from .lower import (
+    LoopFormation,
+    LoopLoweringError,
+    PhaseDependencyGraph,
+    PhaseRecord,
+    buffer_usage,
+    form_loops,
+    lower_graph,
+)
 
 __all__ = [
     "Buffer",
@@ -50,4 +59,11 @@ __all__ = [
     "Phase",
     "Program",
     "Kernel",
+    "LoopFormation",
+    "LoopLoweringError",
+    "PhaseDependencyGraph",
+    "PhaseRecord",
+    "buffer_usage",
+    "form_loops",
+    "lower_graph",
 ]

@@ -129,8 +129,16 @@ class BinaryOp:
 
 @dataclass(frozen=True)
 class UnaryOp:
+    """A unary expression.
+
+    ``dtype`` is only meaningful for ``op == "cast"``. Keeping it on the
+    expression avoids introducing a separate cast statement just for dtype
+    transitions introduced by decomposition.
+    """
+
     op: str
     operand: Any
+    dtype: Any = None
 
 
 @dataclass(frozen=True)

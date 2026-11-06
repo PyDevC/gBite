@@ -71,7 +71,9 @@ def verify_program(program: Program) -> None:
 
     _check_attrs(program.attrs, "Program")
     state = _State(program, declared)
-    scope: set[str] = set()
+    # Declared shape parameters are program-wide constants. Symbolic extents
+    # and index expressions may reference them from any phase.
+    scope: set[str] = set(state.shape_params)
     phase_locals: set[str] = set()
     _walk_items(program.body, state, scope, phase_locals, in_phase=False, in_device_loop=False)
 
