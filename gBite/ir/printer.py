@@ -18,124 +18,105 @@ class Printer(IRVisitor):
     def get_formatted(self, node) -> str:
         return self.visit(node)
 
+    def print(self, node):
+        print(self.get_formatted(node))
+
 class TensorIRPrinter(Printer):
-    def __init__(self, ir_module):
-        super().__init__(ir_module)
-        self.ambigous_tensor_id = -1
+    def name(self, t: TensorType) -> str:
+        return f"%{t.name}"
 
-    def tensor_name(self, tensor: TensorType):
-        if tensor.name:
-            return tensor.name
+    def type_str(self, t: TensorType) -> str:
+        return f"{t.dtype}{t.shape}"
 
-        self.ambigous_tensor_id += 1
-        return "%amb_tensor" + str(self.ambigous_tensor_id)
+    def result_str(self, r) -> str:
+        rs = r if isinstance(r, (tuple, list)) else (r,)
+        return ", ".join(f"{self.name(t)}: {self.type_str(t)}" for t in rs)
+
+    def operand(self, x) -> str:
+        """Operands print as %name only. Types appear once, on the defining line."""
+        if isinstance(x, TensorType):
+            return self.name(x)
+        if isinstance(x, TensorView):
+            return f"{self.name(x.view_of)}_view"
+        if isinstance(x, (list, tuple)):
+            return "[" + ", ".join(self.operand(i) for i in x) + "]"
+        return repr(x)
+
+    def call(self, name: str, operands=(), **attrs) -> str:
+        parts = [self.operand(o) for o in operands if o is not None]
+        parts += [f"{k}={self.operand(v)}" for k, v in attrs.items() if v is not None]
+        return f"{name}({', '.join(parts)})"
+
+    def format_op(self, node) -> str:
+        return f"{self.result_str(node.result)} = {self.visit(node)}"
+
+    def get_TensorOp_name(self, op: TensorOp) -> str:
+        return op.name.lower()
 
     def visit_TensorType(self, node: TensorType) -> str:
-        return f"{self.tensor_name(node)}: {node.dtype}{node.shape}"
+        return f"{self.name(node)}: {self.type_str(node)}"
 
     def visit_TensorView(self, node: TensorView) -> str:
-        return f"{self.tensor_name(node.view_of)}_view: {node.view_of.dtype}{node.view_of.shape}"
-
-    def get_TensorOp_name(self, op: TensorOp):
-        return op.name.lower()
+        return f"{self.operand(node)}: {self.type_str(node.view_of)}"
 
     def visit_PointwiseOp(self, node: PointwiseOp) -> str:
         op = self.get_TensorOp_name(node.op)
-        tensor = self.visit_TensorType(node.tensor)
-        other = self.visit_TensorType(node.other) if isinstance(node.other, TensorType) else node.other
-        return f"tensor.{op}({tensor}, {other})"
+        return self.call(f"tensor.{op}", [node.tensor, node.other])
 
     def visit_ShapeOp(self, node: ShapeOp) -> str:
         op = self.get_TensorOp_name(node.op)
-        tensor = self.visit_TensorType(node.tensor) if isinstance(node.tensor, TensorType) else self.visit_TensorView(node.tensor)
-        dims = [node.dim] if node.dim else node.dims
-        shape = node.shape_arg
-        return f"tensor.{op}({tensor}, dims={dims}, shape={shape})"
+        return self.call(
+            f"tensor.{op}", [node.tensor],
+            dim=node.dim, dims=node.dims, shape=node.shape_arg,
+        )
 
     def visit_TensorIndexOp(self, node: TensorIndexOp) -> str:
         op = self.get_TensorOp_name(node.op)
-        if isinstance(node.tensors, (tuple, list)):
-            tensors = []
-            for tensor in node.tensors:
-                if isinstance(tensor, TensorType):
-                    tensors.append(self.visit_TensorType(tensor))
-                elif isinstance(tensor, TensorView):
-                    tensors.append(self.visit_TensorView(tensor))
-                else:
-                    raise ValueError(f"Value of type {type(tensor).__name__} cannot be indexed.")
-
-            t_names = "[" + ", ".join([t for t in tensors]) + "]"
-            return f"tensor.{op}({t_names})"
-
-        else:
-            tensor = node.tensors
-            if isinstance(tensor, TensorType):
-                t_name = self.visit_TensorType(tensor)
-            elif isinstance(tensor, TensorView):
-                t_name = self.visit_TensorView(tensor)
-            else:
-                raise ValueError(f"Value of type {type(tensor).__name__} cannot be indexed.")
-
-            return f"tensor.{op}({t_name})"
+        return self.call(f"tensor.{op}", [node.tensors])
 
     def visit_TensorReduceOp(self, node: TensorReduceOp) -> str:
         op = self.get_TensorOp_name(node.op)
-        tensor = self.visit_TensorType(node.tensor)
-        dim = node.dim
-        dtype = node.dtype
-
-        return f"tensor.{op}({tensor}, dim={dim}, dtype={dtype})"
+        return self.call(
+            f"tensor.{op}", [node.tensor],
+            dim=node.dim, keepdim=node.keepdim, dtype=node.dtype,
+            correction=getattr(node, "correction", None),
+        )
 
     def visit_TensorSliceOp(self, node: TensorSliceOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        return f"tensor.slice({tensor}, {node.slice})"
+        attrs = dict(zip(("dim", "start", "end", "step"), node.slice))
+        return self.call("tensor.slice", [node.tensor], **attrs)
 
     def visit_TensorCloneOp(self, node: TensorCloneOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        return f"tensor.clone({tensor})"
+        return self.call("tensor.clone", [node.tensor])
 
     def visit_TensorConstructOp(self, node: TensorConstructOp) -> str:
         op = self.get_TensorOp_name(node.op)
-        tensor_like = self.visit_TensorType(node.tensor_like)
-
-        return f"tensor.{op}({tensor_like})"
+        return self.call(f"tensor.{op}", [node.tensor_like])
 
 class TensorComputeIRPrinter(TensorIRPrinter):
-    def __init__(self, ir_module):
-        super().__init__(ir_module)
-
     def visit_SoftmaxOp(self, node: SoftmaxOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        return f"compute.softmax({tensor}, dims={node.dims})"
+        return self.call("compute.softmax", [node.tensor], dims=node.dims)
 
     def visit_MatmulOp(self, node: MatmulOp) -> str:
-        x_tensor = self.visit_TensorType(node.x_tensor)
-        y_tensor = self.visit_TensorType(node.y_tensor)
-        return f"compute.matmul({x_tensor}, {y_tensor})"
-
-    def visit_BatchNormOp(self, node: BatchNormOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        return f"compute.batchnorm({tensor})"
-
-    def visit_LayerNormOp(self, node: LayerNormOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        return f"compute.layernorm({tensor})"
+        return self.call("compute.matmul", [node.x_tensor, node.y_tensor])
 
     def visit_BMatmulOp(self, node: BMatmulOp) -> str:
-        x_tensor = self.visit_TensorType(node.x_tensor)
-        y_tensor = self.visit_TensorType(node.y_tensor)
-        return f"compute.bmatmul({x_tensor}, {y_tensor})"
+        return self.call("compute.bmatmul", [node.x_tensor, node.y_tensor])
+
+    def visit_AddmmOp(self, node) -> str:
+        return self.call("compute.addmm", [node.bias, node.x, node.weight_t])
+
+    def visit_BatchNormOp(self, node: BatchNormOp) -> str:
+        return self.call("compute.batchnorm", [node.tensor])
+
+    def visit_LayerNormOp(self, node: LayerNormOp) -> str:
+        return self.call("compute.layernorm", [node.tensor])
 
     def visit_LinearOp(self, node: LinearOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        weight = self.visit_TensorType(node.weight)
-        return f"compute.linear({tensor}, {weight})"
+        return self.call("compute.linear", [node.tensor, node.weight])
 
     def visit_EmbeddingOp(self, node: EmbeddingOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        weight = self.visit_TensorType(node.weight)
-        return f"compute.embedding({tensor}, {weight})"
+        return self.call("compute.embedding", [node.tensor, node.weight])
 
     def visit_DropoutOp(self, node: DropoutOp) -> str:
-        tensor = self.visit_TensorType(node.tensor)
-        return f"compute.dropout({tensor}, p={node.p})"
+        return self.call("compute.dropout", [node.tensor], p=node.p)
