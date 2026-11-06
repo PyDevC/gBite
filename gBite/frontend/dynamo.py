@@ -4,12 +4,13 @@ import torch
 from torch._dynamo.backends.common import aot_autograd
 
 from .graph import FxGraphLowering
-from .debug import print_tensor_compute_ir
+from gBite.ir.printer import TensorComputeIRPrinter
 
 def fw_compile(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor], **kwargs) -> Callable:
     graph_lowering = FxGraphLowering(gm, example_inputs, full_lowering=True)
     graph_lowering.run()
-    print_tensor_compute_ir(graph_lowering)
+    ir_module = graph_lowering.get_ir_module()
+    TensorComputeIRPrinter(ir_module).print()
     return gm
 
 def compile_trace(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor], **kwargs) -> Callable:

@@ -1,5 +1,7 @@
 from .tensor import *
 from .compute import *
+from gBite.ir.func import IRFunction
+from gBite.ir.module import IRModule
 
 class IRVisitor:
     def visit(self, node) -> str:
@@ -11,15 +13,42 @@ class IRVisitor:
         raise ValueError(f"No visitor method possible for {type(node).__name__}.")
 
 class Printer(IRVisitor):
-    def __init__(self, ir_module):
-        self.operations = ir_module.operations
-        self.inputs = ir_module.graph_inputs
+    def __init__(self, ir_module: IRModule):
+        self.main_func = ir_module.get_start_point()
+        self.other_funcs = {name:func for name, func in ir_module.kernel_funcs.items() if name != "main"}
 
     def get_formatted(self, node) -> str:
         return self.visit(node)
 
-    def print(self, node):
-        print(self.get_formatted(node))
+    def _fmt_result(self, r):
+        rs = r if isinstance(r, tuple) else (r,)
+        return ", ".join(f"%{t.name}: {t.dtype}{list(t.shape)}" for t in rs)
+
+    def print(self):
+        for func in self.other_funcs.values():
+            self.print_func(func)
+
+        self.print_func(self.main_func)
+
+    def print_func(self, func: IRFunction):
+        # print function signature
+        print(func.name, end="()")
+        print("{")
+
+        print("\tParams:")
+        print()
+        for params in func.params:
+            print(f"\t{self.get_formatted(params)}")
+
+        print()
+        print("\tBody:")
+        print()
+        for op in func.body:
+            print(f"\t{self._fmt_result(op.result)}", end=" = ")
+            print(self.get_formatted(op))
+
+        print(f"\treturn {self._fmt_result(func.body[-1].result)}")
+        print("}")
 
 class TensorIRPrinter(Printer):
     def name(self, t: TensorType) -> str:
