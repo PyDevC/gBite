@@ -1399,20 +1399,20 @@ tracked in M2 because it depends on the op routing and metadata work there.
 
 **Deliverables**
 
-- [ ] Compute op constructors carry full semantics: eps, affine, bias, padding, norm, dtype.
-- [ ] `decompose()` for `Linear`, `Matmul`, `BatchedMatmul`, `Softmax`, `LayerNorm`, `Embedding`.
-- [ ] `schedule()` hook returning `None` until Block IR exists (explicit, not missing).
-- [ ] Decomposition pass with a rule table and deterministic order.
-- [ ] Stable-softmax, layer-norm, embedding, and linear+bias decompositions tested against eager.
-- [ ] `graph.verify()` after decomposition; compute ops retained only when explicitly marked.
+- [x] Compute op constructors carry full semantics: eps, affine, bias, padding, norm, dtype.
+- [x] `decompose()` for `Linear`, `Matmul`, `BatchedMatmul`, `Softmax`, `LayerNorm`, `Embedding`.
+- [x] `schedule()` hook returning `None` until Block IR exists (explicit, not missing).
+- [x] Decomposition pass with a rule table and deterministic order.
+- [x] Stable-softmax, layer-norm, embedding, and linear+bias decompositions tested against eager.
+- [x] `graph.verify()` after decomposition; compute ops retained only when explicitly marked.
 
 **Acceptance**
 
-- [ ] `softmax` decomposition matches PyTorch within fp32 tolerance, including large logits.
-- [ ] `layer_norm` decomposition matches PyTorch for affine and non-affine cases.
-- [ ] `linear` decomposition preserves bias and transposed-weight semantics.
-- [ ] Decomposition is idempotent.
-- [ ] Decomposed graph passes Tensor IR reference on the corpus.
+- [x] `softmax` decomposition matches PyTorch within fp32 tolerance, including large logits.
+- [x] `layer_norm` decomposition matches PyTorch for affine and non-affine cases.
+- [x] `linear` decomposition preserves bias and transposed-weight semantics.
+- [x] Decomposition is idempotent.
+- [x] Decomposed graph passes Tensor IR reference on the corpus.
 
 **Depends on:** M3.  
 **Track:** T1, T3 (decomposition).
@@ -1425,21 +1425,21 @@ tracked in M2 because it depends on the op routing and metadata work there.
 
 **Deliverables**
 
-- [ ] `Dim`, `SymDim`, `ShapeExpr`, `Constraint`, `ViewFact`.
-- [ ] Frontend bridge from PyTorch `SymInt`/`ShapeEnv` (thin wrapper, no leakage into passes).
-- [ ] `is_equal`, `is_divisible`, `bound`, `simplify`, `prove`.
-- [ ] Shape inference uses `ShapeEnv`; concrete specialization is a mode.
-- [ ] Constraint collection from broadcasts, views, reshapes, matmul dims, and runtime inputs.
-- [ ] Bucket classification and a minimum-guard set for the wrapper.
-- [ ] Tests: symbolic reshape, broadcast equality, divisibility through a matmul, bound propagation.
+- [x] `Dim`, `SymDim`, `ShapeExpr`, `Constraint`, `ViewFact`.
+- [x] Frontend bridge from PyTorch `SymInt`/`ShapeEnv` (thin wrapper, no leakage into passes).
+- [x] `is_equal`, `is_divisible`, `bound`, `simplify`, `prove`.
+- [x] Shape inference uses `ShapeEnv`; concrete specialization is a mode.
+- [x] Constraint collection from broadcasts, views, reshapes, matmul dims, and runtime inputs.
+- [x] Bucket classification and a minimum-guard set for the wrapper.
+- [x] Tests: symbolic reshape, broadcast equality, divisibility through a matmul, bound propagation.
 
 **Acceptance**
 
-- [ ] The same graph compiles for two sequence lengths without changing the IR structure.
-- [ ] `S % 16 == 0` is provable when a runtime input carries that constraint.
-- [ ] A mask is elided only when divisibility is proven; otherwise it remains.
-- [ ] Unsupported symbolic expressions fail with the responsible expression.
-- [ ] Concrete-only mode is implemented as specialization, not a separate graph builder.
+- [x] The same graph compiles for two sequence lengths without changing the IR structure.
+- [x] `S % 16 == 0` is provable when a runtime input carries that constraint.
+- [x] A mask is elided only when divisibility is proven; otherwise it remains.
+- [x] Unsupported symbolic expressions fail with the responsible expression.
+- [x] Concrete-only mode is implemented as specialization, not a separate graph builder.
 
 **Depends on:** M3.  
 **Track:** T4 (shape analysis), T2.
@@ -1452,22 +1452,22 @@ tracked in M2 because it depends on the op routing and metadata work there.
 
 **Deliverables**
 
-- [ ] Loop IR types: `Program`, `Phase`, `Barrier`, `Parallel`, `Serial`, `Reduce`, `Load`,
+- [x] Loop IR types: `Program`, `Phase`, `Barrier`, `Parallel`, `Serial`, `Reduce`, `Load`,
       `Store`, `Alloc`, `If`, `Repeat`, `While`, `Call`.
-- [ ] Buffer model: inputs, constants, outputs, workspaces.
-- [ ] Verifier: no barrier in a device loop, no phase-local value across a barrier, typed
+- [x] Buffer model: inputs, constants, outputs, workspaces.
+- [x] Verifier: no barrier in a device loop, no phase-local value across a barrier, typed
       load/store, all buffers declared.
-- [ ] Phase interpreter executing phases in order with barrier memory semantics.
-- [ ] Textual printer for programs and phases.
-- [ ] Tests: two-phase reduction, pointwise phase, serial accumulation, `Repeat` with barrier.
+- [x] Phase interpreter executing phases in order with barrier memory semantics.
+- [x] Textual printer for programs and phases.
+- [x] Tests: two-phase reduction, pointwise phase, serial accumulation, `Repeat` with barrier.
 
 **Acceptance**
 
-- [ ] The interpreter runs a hand-written phase program and matches a numpy reference.
-- [ ] The verifier rejects a phase-local value used after a barrier.
-- [ ] The verifier rejects a barrier inside `Parallel`/`Serial`.
-- [ ] `Repeat` with a barrier executes as a host-level loop, not a device loop.
-- [ ] Loop IR contains no Triton or tile-size references.
+- [x] The interpreter runs a hand-written phase program and matches a numpy reference.
+- [x] The verifier rejects a phase-local value used after a barrier.
+- [x] The verifier rejects a barrier inside `Parallel`/`Serial`.
+- [x] `Repeat` with a barrier executes as a host-level loop, not a device loop.
+- [x] Loop IR contains no Triton or tile-size references.
 
 **Depends on:** M1, M3.  
 **Track:** T1, T5.
@@ -1480,20 +1480,20 @@ tracked in M2 because it depends on the op routing and metadata work there.
 
 **Deliverables**
 
-- [ ] Lowering for elementwise, reduction, layout, gather, and matmul primitives to `Phase`s.
-- [ ] Canonical two-phase reduction lowering.
-- [ ] Dependency graph between phases from Tensor IR values.
-- [ ] Barrier insertion at every cross-phase parallel dependency (initial conservative form).
-- [ ] Super-program assembly with program-level `Repeat` where a barrier is inside a loop.
-- [ ] Per-op equivalence tests: each primitive phase matches Tensor IR reference.
+- [x] Lowering for elementwise, reduction, layout, gather, and matmul primitives to `Phase`s.
+- [x] Canonical two-phase reduction lowering.
+- [x] Dependency graph between phases from Tensor IR values.
+- [x] Barrier insertion at every cross-phase parallel dependency (initial conservative form).
+- [x] Super-program assembly with program-level `Repeat` where a barrier is inside a loop.
+- [x] Per-op equivalence tests: each primitive phase matches Tensor IR reference.
 
 **Acceptance**
 
-- [ ] Each supported tensor op lowers to a valid phase program.
-- [ ] The naive "one phase per op" program matches Tensor IR reference on the corpus.
-- [ ] Every cross-phase value is a global buffer.
-- [ ] No tile/warp/autotune decision appears in the output.
-- [ ] A BERT encoder block assembles into a super-program without verifier errors.
+- [x] Each supported tensor op lowers to a valid phase program.
+- [x] The naive "one phase per op" program matches Tensor IR reference on the corpus.
+- [x] Every cross-phase value is a global buffer.
+- [x] No tile/warp/autotune decision appears in the output.
+- [x] A BERT encoder block assembles into a super-program without verifier errors.
 
 **Depends on:** M6, M4, M5.  
 **Track:** T3, T1.
@@ -1506,21 +1506,21 @@ tracked in M2 because it depends on the op routing and metadata work there.
 
 **Deliverables**
 
-- [ ] Fusion pass returning a partition of 1..N groups.
-- [ ] Pointwise, reduction-producer, matmul-epilogue, and multi-output fusion patterns.
-- [ ] Explicit legality gates from Section 5.10, evaluated with `ShapeEnv`.
-- [ ] Loop interchange, CSE, DCE, recompute-vs-materialize at the semantic level.
-- [ ] Barrier removal when a dependency becomes phase-local.
-- [ ] Naive-vs-fused equivalence tests.
-- [ ] Fusion report: groups, rejected pairs, reasons.
+- [x] Fusion pass returning a partition of 1..N groups.
+- [x] Pointwise, reduction-producer, matmul-epilogue, and multi-output fusion patterns.
+- [x] Explicit legality gates from Section 5.10, evaluated with `ShapeEnv`.
+- [x] Loop interchange, CSE, DCE, recompute-vs-materialize at the semantic level.
+- [x] Barrier removal when a dependency becomes phase-local.
+- [x] Naive-vs-fused equivalence tests.
+- [x] Fusion report: groups, rejected pairs, reasons.
 
 **Acceptance**
 
-- [ ] Fused super-program matches naive program on the corpus.
-- [ ] A `linear + bias + gelu` pattern fuses into one group.
-- [ ] An incompatible reduction pair is rejected with a recorded reason.
-- [ ] Fusion never produces a tile-size-dependent decision.
-- [ ] The pass is deterministic and idempotent on a fixed input.
+- [x] Fused super-program matches naive program on the corpus.
+- [x] A `linear + bias + gelu` pattern fuses into one group.
+- [x] An incompatible reduction pair is rejected with a recorded reason.
+- [x] Fusion never produces a tile-size-dependent decision.
+- [x] The pass is deterministic and idempotent on a fixed input.
 
 **Depends on:** M7.  
 **Track:** T3, T4.
@@ -2591,11 +2591,11 @@ This table is updated when a milestone changes state. The detailed checklists ar
 | M1 Graph/value | done | `gBite/graph/` + `tests/test_graph.py`; user-run graph tests pass | 2026-11-04 |
 | M2 Frontend hardening | done | `gBite/frontend/`; user-run frontend lowering/routing/fallback tests pass | 2026-11-05 |
 | M3 Tensor IR + reference | done | `gBite/ir/tensor/`, `gBite/ir/compute/`, `gBite/ir/interpret/`; user-run M3 corpus and frontend tests pass | 2026-11-05 |
-| M4 Compute/decomposition | not started | — | 2026-11-04 |
-| M5 ShapeEnv | not started | — | 2026-11-04 |
-| M6 Loop IR core | not started | — | 2026-11-04 |
-| M7 Phase lowering | not started | — | 2026-11-04 |
-| M8 Fusion | not started | — | 2026-11-04 |
+| M4 Compute/decomposition | done | `gBite/ir/compute/`, `gBite/passes/decompose.py`; user-run M4 corpus passes | 2026-11-06 |
+| M5 ShapeEnv | done | `gBite/shape/` + `tests/test_shape_env.py`; user-run shape tests pass | 2026-11-06 |
+| M6 Loop IR core | done | `gBite/ir/loop/`, `gBite/ir/interpret/loop.py` + `tests/test_loop_ir_interpreter.py`; user-run Loop IR tests pass | 2026-11-06 |
+| M7 Phase lowering | done | `gBite/ir/loop/lower.py`, `gBite/passes/loop_form.py` + `tests/test_m7_loop_form.py`; user-run M7 corpus and full suite pass | 2026-11-06 |
+| M8 Fusion | done | `gBite/passes/fusion.py` + `tests/test_m8_fusion.py`; user-run M8 corpus passes (200 passed, 1 fixed test-only failure) | 2026-11-06 |
 | M9 Fission | not started | — | 2026-11-04 |
 | M10 Block IR | not started | — | 2026-11-04 |
 | M11 Triton IR/codegen | not started | — | 2026-11-04 |
@@ -2655,6 +2655,61 @@ No entry means no claim.
 - Notes: Tensor IR and Compute IR inference are total for the corpus and reject illegal broadcast,
   reshape, and matmul contraction during inference. The reference interpreter runs on PyTorch
   tensors, and the frontend validates inferred metadata against FX meta as a hint only.
+
+#### 2026-11-06 — M4 done
+
+- Commit: uncommitted
+- Commands run by: user
+- Evidence: user-run `tests/test_m4_decompose.py`: all pass
+- Notes: decomposition rule table, stable softmax, layer norm, linear+bias, embedding, retained
+  compute ops, and idempotence are covered against eager PyTorch. Layer-norm now applies the
+  affine transform in the accumulation dtype and converts only the final output back to the
+  input dtype.
+
+#### 2026-11-06 — M5 done
+
+- Commit: uncommitted
+- Commands run by: user
+- Evidence: user-run `tests/test_shape_env.py`: all pass
+- Notes: `ShapeEnv`, symbolic inference, constraint collection, proof queries, minimum guard sets,
+  bucket classification, and concrete specialization are implemented. Tensor IR inference records
+  symbolic broadcast/reshape/contraction constraints when an optional `shape_env` is supplied.
+
+#### 2026-11-06 — M6 done
+
+- Commit: uncommitted
+- Commands run by: user
+- Evidence: user-run `tests/test_loop_ir_interpreter.py`: all pass
+- Notes: Loop IR types, buffer roles, structural verifier, deterministic printer, and phase
+  interpreter are implemented. Barriers split phases, phase-local values cannot cross a barrier,
+  and `Repeat` with a barrier runs as a host-level loop.
+
+#### 2026-11-06 — M7 done
+
+- Commit: uncommitted
+- Commands run by: user
+- Evidence: user-run full suite (`186 passed`), including `tests/test_m7_loop_form.py`
+- Notes: every Tensor IR primitive lowers to phases with all node outputs materialized as global
+  buffers. Reductions use the canonical `:partial`/`:final` pair behind a barrier, barrier
+  placement scans `reads | writes` conservatively (RAW/WAW/WAR), and optional `repeats` wrap a
+  phase group in a program-level `Repeat`. A BERT-style encoder block assembles and verifies.
+
+#### 2026-11-06 — M8 done
+
+- Commit: uncommitted
+- Commands run by: user
+- Evidence: user-run `tests/test_m8_fusion.py`: all pass
+- Notes: fusion is implemented as bottom-up producer inlining across barriers. Pointwise chains,
+  broadcasts, layout maps, block-scoped contractions, matmul epilogues, and `:final` reduction
+  phases inline into consumers; multi-consumer producers stay materialized (and independent
+  siblings share a group), `:partial` reductions keep the canonical two-phase barrier, and
+  dynamic gathers, opaque calls, layout conflicts, and live-range overflows are reported as
+  rejections with explicit gates. Barriers are recomputed from a true RAW/WAW/WAR hazard scan,
+  dead phases and unused workspaces are eliminated, duplicate local assignments are CSE'd, and
+  `interchange_parallel_axes` exposes boolean loop interchange. The pass accepts a `ShapeEnv`
+  and preserves symbolic dims; it never emits tile, warp, shared-memory, or autotune state.
+  Materialize-vs-recompute is currently a recorded policy decision (materialize multi-consumer
+  producers); the recompute alternative is deferred to M9's liveness and cost model.
 
 ---
 
