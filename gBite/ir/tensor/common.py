@@ -30,8 +30,19 @@ def _is_concrete(dim: Any) -> bool:
     return isinstance(dim, int) and not isinstance(dim, bool)
 
 
-def _broadcast_shape(*shapes: tuple[Any, ...]) -> tuple[Any, ...]:
-    """Broadcast concrete shapes, rejecting incompatible concrete dimensions."""
+def _broadcast_shape(
+    *shapes: tuple[Any, ...], env: Any = None
+) -> tuple[Any, ...]:
+    """Broadcast concrete or symbolic shapes.
+
+    When a :class:`gBite.shape.ShapeEnv` is supplied, unprovable symbolic
+    equalities are recorded as constraints instead of being assumed. The
+    concrete-only behavior (``env is None``) is unchanged.
+    """
+    if env is not None:
+        from gBite.shape.infer import broadcast_shape
+
+        return broadcast_shape(*shapes, env=env)
     if not shapes:
         return ()
     reverse = [list(reversed(shape)) for shape in shapes]
@@ -164,14 +175,20 @@ def resolve_reshape(
     requested: Any,
     *,
     allow_zero: bool = False,
+    env: Any = None,
 ) -> tuple[Any, ...]:
     """Resolve a reshape target, including one ``-1`` dimension.
 
     A concrete input and output must have the same number of elements. A zero
     in the target is treated as "copy this dimension from the input" when
     ``allow_zero`` is set (the PyTorch ``reshape`` convention is otherwise not
-    inferred here).
+    inferred here). When ``env`` is supplied, symbolic matches are proven or
+    recorded instead of assumed.
     """
+    if env is not None:
+        from gBite.shape.infer import resolve_reshape as symbolic_reshape
+
+        return symbolic_reshape(current, requested, allow_zero=allow_zero, env=env)
     current_shape = _as_tuple(current)
     target = list(_as_tuple(requested))
     if not target and current_shape:
@@ -224,11 +241,19 @@ def resolve_reshape(
 def check_matmul_shapes(
     left: Iterable[Any],
     right: Iterable[Any],
+    *,
+    env: Any = None,
 ) -> tuple[tuple[Any, ...], tuple[Any, ...], Any]:
     """Return broadcast batch shape, output shape, and the contraction size.
 
-    Follows ``torch.matmul`` for vectors, matrices, and batched inputs.
+    Follows ``torch.matmul`` for vectors, matrices, and batched inputs. When
+    ``env`` is supplied, unprovable symbolic equalities are recorded as
+    constraints.
     """
+    if env is not None:
+        from gBite.shape.infer import check_matmul_shapes as symbolic_matmul
+
+        return symbolic_matmul(left, right, env=env)
     left_shape = list(_as_tuple(left))
     right_shape = list(_as_tuple(right))
     if not left_shape or not right_shape:

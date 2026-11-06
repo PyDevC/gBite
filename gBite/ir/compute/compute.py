@@ -258,7 +258,9 @@ class MatmulOp(_BaseComputeOp):
         if len(operands) < 2:
             raise ValueError("Matmul requires two operands")
         left, right = operands[0], operands[1]
-        _, output, _ = check_matmul_shapes(left.shape, right.shape)
+        _, output, _ = check_matmul_shapes(
+            left.shape, right.shape, env=attrs.get("shape_env")
+        )
         return [
             meta_from_shape_dtype(
                 output, _matmul_dtype(left, right), left.device
@@ -344,7 +346,9 @@ class BatchedMatmulOp(BMatmulOp):
         if len(operands) < 2:
             raise ValueError("Batched matmul requires two operands")
         left, right = operands[0], operands[1]
-        _, output, _ = check_matmul_shapes(left.shape, right.shape)
+        _, output, _ = check_matmul_shapes(
+            left.shape, right.shape, env=attrs.get("shape_env")
+        )
         return [
             meta_from_shape_dtype(
                 output, _matmul_dtype(left, right), left.device
@@ -628,14 +632,6 @@ class LayerNormOp(_BaseComputeOp):
         )
         result: Any = ResultRef(len(steps) - 1, 0)
 
-        if stats_dtype is not None and stats_dtype != input_dtype:
-            steps.append(
-                DecompositionStep(
-                    ShapeOp(TensorOp.ToDtype, dtype=input_dtype), (result,)
-                )
-            )
-            result = ResultRef(len(steps) - 1, 0)
-
         if weight_index is not None:
             steps.append(
                 DecompositionStep(
@@ -648,6 +644,16 @@ class LayerNormOp(_BaseComputeOp):
             steps.append(
                 DecompositionStep(
                     PointwiseOp(TensorOp.Add), (result, OperandRef(bias_index))
+                )
+            )
+            result = ResultRef(len(steps) - 1, 0)
+
+        # The affine transform is applied in the accumulation dtype; only the
+        # final normalized output is converted back to the input dtype.
+        if stats_dtype is not None and stats_dtype != input_dtype:
+            steps.append(
+                DecompositionStep(
+                    ShapeOp(TensorOp.ToDtype, dtype=input_dtype), (result,)
                 )
             )
             result = ResultRef(len(steps) - 1, 0)

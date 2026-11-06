@@ -138,7 +138,7 @@ class DecompositionTestCase(unittest.TestCase):
 class TestDecompositionRules(unittest.TestCase):
     def test_rule_table_is_deterministic(self):
         self.assertEqual(
-            [rule.name for rule in DECOMPOSITION_RULES],
+            tuple(rule.name for rule in DECOMPOSITION_RULES),
             (
                 "softmax",
                 "matmul",
@@ -376,8 +376,11 @@ class TestLayerNormDecomposition(DecompositionTestCase):
 
     def test_half_stats_stay_float32(self):
         x = torch.randn(2, 3, 8, dtype=torch.float16)
-        weight = torch.randn(8, dtype=torch.float16)
-        bias = torch.randn(8, dtype=torch.float16)
+        # Mixed precision: half input with float32 affine parameters keeps the
+        # row statistics in the accumulation dtype (float32) while the output
+        # returns to the input dtype.
+        weight = torch.randn(8, dtype=torch.float32)
+        bias = torch.randn(8, dtype=torch.float32)
         expected = torch.ops.aten.native_layer_norm.default(
             x, (8,), weight, bias, 1e-5
         )

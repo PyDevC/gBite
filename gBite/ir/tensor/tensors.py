@@ -275,6 +275,7 @@ class PointwiseOp(_BaseTensorOp):
         shape = _as_tuple(first.shape)
         dtype = first.dtype
         device = first.device
+        env = attrs.get("shape_env")
 
         if self.op == TensorOp.Where:
             if len(operands) != 3:
@@ -284,11 +285,12 @@ class PointwiseOp(_BaseTensorOp):
                 _as_tuple(condition.shape),
                 _as_tuple(true_value.shape),
                 _as_tuple(false_value.shape),
+                env=env,
             )
             dtype = promote_dtype(true_value.dtype, false_value.dtype)
         elif len(operands) >= 2:
             second = operands[1]
-            shape = _broadcast_shape(shape, _as_tuple(second.shape))
+            shape = _broadcast_shape(shape, _as_tuple(second.shape), env=env)
             dtype = promote_dtype(dtype, second.dtype)
         elif self.other is not None and not _is_tensor_like(self.other):
             dtype = promote_tensor_scalar(dtype, self.other)
@@ -419,7 +421,9 @@ class TensorContractionOp(_BaseTensorOp):
                 )
             output = (left_shape[0], left_shape[1], right_shape[2])
         else:
-            _, output, _ = check_matmul_shapes(left.shape, right.shape)
+            _, output, _ = check_matmul_shapes(
+                left.shape, right.shape, env=attrs.get("shape_env")
+            )
 
         return [meta_from_shape_dtype(output, left.dtype, left.device)]
 
@@ -448,7 +452,9 @@ class ShapeOp(_BaseTensorOp):
         if op in (TensorOp.View, TensorOp.Reshape):
             target = _shape_target(self, attrs)
             if target is not None:
-                shape = list(resolve_reshape(shape, target))
+                shape = list(
+                    resolve_reshape(shape, target, env=attrs.get("shape_env"))
+                )
         elif op in (TensorOp.Permute, TensorOp.Premute):
             dims = _dims_arg(self, attrs)
             if dims is None:
@@ -723,6 +729,7 @@ class TensorIndexOp(_BaseTensorOp):
                 _as_tuple(operands[0].shape),
                 _as_tuple(operands[1].shape),
                 _as_tuple(operands[2].shape),
+                env=attrs.get("shape_env"),
             )
             dtype = promote_dtype(operands[1].dtype, operands[2].dtype)
         elif op in (TensorOp.Scatter, TensorOp.ScatterAdd):
@@ -739,7 +746,9 @@ class TensorIndexOp(_BaseTensorOp):
         elif op == TensorOp.MaskedFill:
             if len(operands) < 2:
                 raise ValueError("MaskedFill requires input and mask")
-            shape = _broadcast_shape(shape, _as_tuple(operands[1].shape))
+            shape = _broadcast_shape(
+                shape, _as_tuple(operands[1].shape), env=attrs.get("shape_env")
+            )
             dtype = first.dtype
             if len(operands) >= 3:
                 # PyTorch's tensor overload accepts only a zero-dimensional

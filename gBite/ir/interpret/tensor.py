@@ -93,14 +93,18 @@ class TensorInterpreter:
             return value
 
         values = _result_tuple(result, node)
-        if len(values) < len(outputs):
+        positions = list(node.output_indices) if node.output_indices else [
+            index for index in range(len(outputs))
+        ]
+        highest = max(positions) if positions else -1
+        if len(values) <= highest:
             raise RuntimeError(
                 f"{node.name} produced {len(values)} value(s) but the graph "
-                f"expects {len(outputs)}"
+                f"expects output slot {highest}"
             )
-        for output, value in zip(outputs, values):
-            self.env[output.id] = value
-        captured = tuple(values[: len(outputs)])
+        for output, position in zip(outputs, positions):
+            self.env[output.id] = values[position]
+        captured = tuple(values[position] for position in positions)
         self.node_outputs[node.id] = captured
         return captured
 
@@ -172,8 +176,16 @@ def _result_tuple(result: Any, node: Any) -> tuple[Any, ...]:
 
 
 def _single_result(result: Any, node: Any) -> Any:
+    index = node.output_indices[0] if node.output_indices else 0
     if isinstance(result, (tuple, list)):
-        if not result:
-            raise RuntimeError(f"{node.name} returned an empty tuple")
-        return result[0]
+        if len(result) <= index:
+            raise RuntimeError(
+                f"{node.name} returned {len(result)} value(s); output slot "
+                f"{index} is required"
+            )
+        return result[index]
+    if index != 0:
+        raise RuntimeError(
+            f"{node.name} returned a single value; output slot {index} is required"
+        )
     return result
