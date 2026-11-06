@@ -104,7 +104,7 @@ class TensorComputeIRPrinter(TensorIRPrinter):
         return self.call("compute.bmatmul", [node.x_tensor, node.y_tensor])
 
     def visit_AddmmOp(self, node) -> str:
-        return self.call("compute.addmm", [node.bias, node.x, node.weight_t])
+        return self.call("compute.addmm", [node.bias, node.tensor, node.weight])
 
     def visit_BatchNormOp(self, node: BatchNormOp) -> str:
         return self.call("compute.batchnorm", [node.tensor])

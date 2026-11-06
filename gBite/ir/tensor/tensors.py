@@ -113,6 +113,7 @@ class PointwiseOp:
         self.inplace = inplace
         self.shape = None
         self.dtype = None
+        self.result: TensorType
 
 class ShapeOp:
     def __init__(
@@ -128,30 +129,37 @@ class ShapeOp:
         self.dim = dim
         self.dims = dims
         self.shape_arg = shape
+        self.result: TensorType
 
 class TensorIndexOp:
     def __init__(self, op: TensorOp, tensors: TensorType | TensorView | list[TensorType] | list[TensorView]):
         self.op = op
         self.tensors = tensors
+        self.result: TensorType
 
 class TensorReduceOp:
-    def __init__(self, op: TensorOp, tensor: TensorType, dim=None, keepdim=False, dtype=None):
+    def __init__(self, op: TensorOp, tensor: TensorType, dim=None, keepdim=False, dtype=None, correction=None):
         self.op = op
         self.tensor = tensor
         self.dim = dim
         self.keepdim = keepdim
         self.dtype = tensor.dtype if dtype is None else dtype
+        self.correction = correction
+        self.result: TensorType
 
 class TensorSliceOp:
     def __init__(self, tensor: TensorType, slice: tuple):
         self.tensor = tensor
         self.slice = slice
+        self.result: TensorType
 
 class TensorCloneOp:
     def __init__(self, tensor: TensorType):
         self.tensor = tensor
+        self.result: TensorType
 
 class TensorConstructOp:
     def __init__(self, op: TensorOp, tensor_like: TensorType):
         self.op = op
         self.tensor_like = tensor_like
+        self.result: TensorType

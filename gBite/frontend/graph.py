@@ -4,28 +4,32 @@ from typing import Any, Iterator
 from typing_extensions import override
 
 import torch
-from torch.fx.node import Argument, Target
+from torch.fx.node import Argument, Target, map_arg
 
-from gBite.ir import TensorType
+from gBite.ir import IRFunction, IRModule, TensorType
 from .lowering import lowerings
 
 # inspired by inductor GraphLowering
 class FxGraphLowering(torch.fx.Interpreter):
-    """Translates FxGraph into Middle lvl IR for Triton Codegen."""
-    graph_outputs: list
+    """Fx Interpreter to lower fx graph nodes to Tensor + Compute IR.
 
+    Interpreter runs node by node to emit Tensor types, and relevant lowered
+    operations.
+    """
     def __init__(self, gm, example_inputs, full_lowering=False):
         super().__init__(gm)
+        self.gm = gm
         self.example_inputs = example_inputs
         self.full_lowering = full_lowering
-        self.graph_input_names = [] # to be propagated inorder to produce function signatures
-        self.graph_inputs = {}
-        self.graph_outputs = []
+        # arg id: TensorType
+        self.graph_inputs: dict[int, TensorType] = {}
+        self.graph_outputs: list[TensorType] = []
         self.operations = []
-        self.current_node = None
-        self.scheduler = None
+        self.unlowered: dict[str, list[str]] = {}
+        self.current_node: torch.fx.Node | None = None
         self.current_device = None
         self.placeholder_idx = -1
+        self.ir_env = {}
 
     def get_current_device_or_throw(self):
         if device := self.current_device:
@@ -61,67 +65,61 @@ class FxGraphLowering(torch.fx.Interpreter):
     def placeholder(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
+        n = self.current_node
+        if n is None:
+            raise ValueError("Couldn't get current node.")
+
         self.placeholder_idx += 1
-        example = super().placeholder(target, args, kwargs=kwargs)
+        example = super().placeholder(target, args, kwargs)
 
-        if self.current_node is not None:
-            meta_val = self.current_node.meta.get("val")
-        else:
-            meta_val = None
-
-        if meta_val is not None:
-            tensor = TensorType(meta_val.shape, meta_val.dtype)
-        else:
-            tensor = TensorType(example.shape, example.dtype)
-
-        self.graph_inputs[target] = tensor
-        self.graph_input_names.append(target)
-        return tensor
-
-    @override
-    def get_attr(
-        self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
-    ) -> Any:
-        def get_recursive_attr(target: Target):
-            target_attrs = str(target).split(".")
-            attr_itr = self.module
-            for attr in target_attrs:
-                if not hasattr(attr_itr, attr):
-                    raise RuntimeError("Node referenced nonexistant target.")
-
-                attr_itr = getattr(attr_itr, attr)
-            return attr_itr
-
-        return get_recursive_attr(target)
+        meta_val = n.meta.get("val", example)
+        tensor = TensorType(meta_val.shape, meta_val.dtype, n.name)
+        self.graph_inputs[self.placeholder_idx] = tensor
+        self.ir_env[n] = tensor
+        return example
 
     @override
     def call_function(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
-        if target is operator.getitem and isinstance(args[0], (list, tuple, dict)):
-            return super().call_function(target, args, kwargs)
+        n = self.current_node
+        assert n is not None
+        out = super().call_function(target, args, kwargs)
 
-        if target not in lowerings:
-            if self.full_lowering:
-                raise ValueError(f"Function call {target} is not lowerable from {lowerings.keys()}")
+        if target is operator.getitem or target not in lowerings:
+            if target is not operator.getitem:
+                if self.full_lowering:
+                    raise ValueError(f"target '{str(target)}' is not lowerable")
 
-            return super().call_function(target, args, kwargs)
+                self.unlowered.setdefault(str(target), []).append(n.name)
+            if isinstance(out, torch.Tensor):
+                self.ir_env[n] = TensorType(out.shape, out.dtype, n.name)
+            return out
 
-        ir_op = lowerings[target](*args) # type: ignore
-        self.operations.append(ir_op)
-        return ir_op
+        ir_args = map_arg(n.args, lambda a: self.ir_env[a])
+        ir_kwargs = map_arg(n.kwargs, lambda a: self.ir_env[a])
+        op = lowerings[target](*ir_args, **ir_kwargs) # type: ignore
+        # return store alias op and return the output
+        # ex: aten.detach
+        if isinstance(op, (TensorType)):
+            self.ir_env[n] = op
+            return out
+        op.result = TensorType(out.shape, out.dtype, n.name)
+        self.operations.append(op)
+        self.ir_env[n] = op.result
+        return out
 
     @override
     def call_method(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
-        pass
+        raise NotImplementedError
 
     @override
     def call_module(
         self, target: Target, args: tuple[Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
-        pass
+        raise NotImplementedError
 
     @override
     def output(
@@ -131,3 +129,9 @@ class FxGraphLowering(torch.fx.Interpreter):
         if not isinstance(result, (tuple, list)):  
             result = (result,)  
         self.graph_outputs = list(result)
+        return result
+
+    def get_ir_module(self) -> IRModule:
+        main_func = IRFunction("main", tuple(self.graph_inputs.values()), self.operations)
+        funcs = {"main": main_func}
+        return IRModule(funcs, self.gm)
