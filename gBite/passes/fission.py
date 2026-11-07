@@ -119,9 +119,9 @@ class FissionPlan:
         for decision in self.materializations:
             marker = " (recompute candidate)" if decision.recompute_eligible else ""
             lines.append(
-                f"  materialize {decision.buffer} "
-                f"[{decision.lifetime[0]}..{decision.lifetime[1]}] "
-                f"{decision.action}: {decision.reason}{marker}"
+                f"  {decision.action} {decision.buffer} "
+                f"[{decision.lifetime[0]}..{decision.lifetime[1]}]: "
+                f"{decision.reason}{marker}"
             )
         for slot in self.workspaces:
             lines.append(
@@ -645,7 +645,10 @@ class FissionPass:
                 for name in writes
                 if any(reader > index for reader in readers.get(name, ()))
             }
-            live_in = tuple(sorted(reads - writes))
+            # A kernel binds every buffer it reads.  Read-modify-write of a
+            # workspace is legal inside one launch and still needs the value
+            # at entry, so this is reads, not reads-minus-writes.
+            live_in = tuple(sorted(reads))
             live_out = tuple(sorted(future_reads | (writes & output_names)))
             attrs: dict[str, Any] = {
                 "structural_key": self._structural_key(segment.items),
@@ -717,7 +720,10 @@ class FissionPass:
                     )
                 if first < index:
                     continue
-                if first == index and name in output_names:
+                if first == index and buffer.role in {"workspace", "output"}:
+                    # In-place read-modify-write inside one launch.  The value
+                    # is either supplied as a workspace or produced by this
+                    # kernel's own write; no cross-kernel copy is implied.
                     continue
                 raise FissionError(
                     f"kernel {index} reads {name!r} before it is materialized "
@@ -751,14 +757,8 @@ class FissionPass:
                 continue
             first, last = lifetimes[name]
             if last <= first:
-                decisions.append(
-                    MaterializationDecision(
-                        name,
-                        "drop",
-                        "workspace is written but never read",
-                        lifetimes[name],
-                    )
-                )
+                # Written but not read by a later kernel: there is no
+                # cross-kernel value to materialize.
                 continue
             producers = writers.get(name, ())
             consumer_phases: list[str] = []
@@ -913,6 +913,7 @@ class FissionPass:
 
     # -- structural key -------------------------------------------------
     def _structural_key(self, items: Iterable[Any]) -> str:
+        items = list(items)
         names = _buffer_names(items)
         mini = Program(
             shape_params=list(self.program.shape_params),

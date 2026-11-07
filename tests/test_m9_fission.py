@@ -328,7 +328,7 @@ class TestWorkspacePlan(unittest.TestCase):
             Barrier(),
             _phase("second_consume", y2, final_value),
         ]
-        return program, x
+        return program, torch.randn(2, 3)
 
     def test_non_overlapping_workspaces_share_one_slot(self):
         program, x = self._two_chain_program(overlap=False)
@@ -365,6 +365,8 @@ class TestWorkspacePlan(unittest.TestCase):
             _phase("left", y1, BinaryOp("add", Load(x1, (i, j)), Const(1.0))),
             _phase("right", y2, BinaryOp("mul", Load(x2, (i, j)), Const(2.0))),
         ]
+        t1 = torch.randn(2, 3)
+        t2 = torch.randn(2, 3)
 
         plan = plan_fission(program)
         self.assertEqual(plan.kernel_count, 1)
@@ -372,7 +374,7 @@ class TestWorkspacePlan(unittest.TestCase):
             [buffer.name for buffer in plan.kernels[0].outputs], ["y1", "y2"]
         )
         self.assertEqual(plan.kernels[0].attrs["live_out"], ("y1", "y2"))
-        _assert_fission_matches(plan, run_loop_ir(program, [x1, x2]), [x1, x2])
+        _assert_fission_matches(plan, run_loop_ir(program, [t1, t2]), [t1, t2])
 
     def test_resource_budget_splits_independent_phases(self):
         program = Program()
@@ -385,6 +387,8 @@ class TestWorkspacePlan(unittest.TestCase):
             _phase("left", y1, BinaryOp("add", Load(x1, (i, j)), Const(1.0))),
             _phase("right", y2, BinaryOp("mul", Load(x2, (i, j)), Const(2.0))),
         ]
+        t1 = torch.randn(2, 3)
+        t2 = torch.randn(2, 3)
 
         plan = plan_fission(program, max_kernel_buffers=2)
         self.assertEqual(plan.kernel_count, 2)
@@ -394,7 +398,7 @@ class TestWorkspacePlan(unittest.TestCase):
                 for decision in plan.decisions
             )
         )
-        _assert_fission_matches(plan, run_loop_ir(program, [x1, x2]), [x1, x2])
+        _assert_fission_matches(plan, run_loop_ir(program, [t1, t2]), [t1, t2])
 
 
 class TestRepeatFission(unittest.TestCase):
