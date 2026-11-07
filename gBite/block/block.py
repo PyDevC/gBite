@@ -1,31 +1,24 @@
+"""Compatibility shim for the early Block IR scaffold.
+
+New code should import from :mod:`gBite.block` or the focused modules
+``target``/``ir``/``schedule``.  This module only re-exports the public names so
+older imports keep working.
+"""
+
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from .ir import BlockIR, BlockVerifyError, verify_block
+from .schedule import BlockScheduleError, schedule, schedule_all
+from .target import CUDA_TARGET, Target, cuda_target
 
-
-@dataclass
-class Target:
-    name: str = "cuda"
-    sm_version: tuple[int, int] = (80, 0)
-    max_threads_per_block: int = 1024
-    max_shared_memory: int = 49152
-    warp_size: int = 32
-    supports_tensor_cores: bool = True
-    supported_dtypes: set = None
-    triton_version: str = "unknown"
-
-
-@dataclass
-class BlockIR:
-    grid: Any = None
-    tile: Any = None
-    attrs: dict[str, Any] = None
-
-    def __post_init__(self):
-        if self.attrs is None:
-            self.attrs = {}
-
-
-def schedule(kernel: Any, target: Target | None = None, shape_env: Any = None) -> BlockIR:
-    return BlockIR()
+__all__ = [
+    "BlockIR",
+    "BlockScheduleError",
+    "BlockVerifyError",
+    "CUDA_TARGET",
+    "Target",
+    "cuda_target",
+    "schedule",
+    "schedule_all",
+    "verify_block",
+]
