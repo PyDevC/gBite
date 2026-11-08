@@ -1,4 +1,21 @@
 """Runtime and wrapper."""
-from .wrapper import Wrapper, compile_and_run
 
-__all__ = ["Wrapper", "compile_and_run"]
+from .wrapper import (
+    CompiledProgram,
+    ShapeClassError,
+    Wrapper,
+    WrapperError,
+    compile_and_run,
+    compile_graph,
+    compile_program,
+)
+
+__all__ = [
+    "CompiledProgram",
+    "ShapeClassError",
+    "Wrapper",
+    "WrapperError",
+    "compile_and_run",
+    "compile_graph",
+    "compile_program",
+]

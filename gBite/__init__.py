@@ -4,8 +4,30 @@ import torch
 from torch._dynamo import register_backend
 
 __all__ = [
-    "bite_compile"
+    "bite_compile",
+    "compile_graph",
+    "compile_program",
 ]
+
+
+def compile_graph(*args: Any, **kwargs: Any) -> Any:
+    """Compile an FX graph through the full gBite pipeline.
+
+    Imported lazily so importing :mod:`gBite` does not pull in the runtime
+    wrapper until it is needed.
+    """
+
+    from gBite.runtime import compile_graph as _compile_graph
+
+    return _compile_graph(*args, **kwargs)
+
+
+def compile_program(*args: Any, **kwargs: Any) -> Any:
+    """Compile a Loop IR program or explicit kernels into a callable."""
+
+    from gBite.runtime import compile_program as _compile_program
+
+    return _compile_program(*args, **kwargs)
 
 
 @register_backend
