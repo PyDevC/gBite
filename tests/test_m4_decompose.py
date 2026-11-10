@@ -20,6 +20,7 @@ import torch
 from gBite.graph import Graph, Meta
 from gBite.ir.compute import (
     BatchedMatmulOp,
+    BatchNormOp,
     BMatmulOp,
     DropoutOp,
     EmbeddingOp,
@@ -27,6 +28,8 @@ from gBite.ir.compute import (
     LinearOp,
     MatmulOp,
     SoftmaxOp,
+    StdOp,
+    VarianceOp,
 )
 from gBite.ir.interpret import TensorInterpreter, assert_allclose
 from gBite.ir.tensor import (
@@ -53,7 +56,10 @@ COMPUTE_OP_TYPES = (
     BMatmulOp,
     LinearOp,
     LayerNormOp,
+    VarianceOp,
+    StdOp,
     EmbeddingOp,
+    DropoutOp,
 )
 
 
@@ -146,7 +152,10 @@ class TestDecompositionRules(unittest.TestCase):
                 "bmm",
                 "linear",
                 "layer-norm",
+                "variance",
+                "std",
                 "embedding",
+                "dropout",
             ),
         )
         self.assertEqual(
@@ -660,9 +669,7 @@ class TestDecompositionPassContract(DecompositionTestCase):
     def test_unregistered_compute_op_requires_explicit_retain(self):
         graph = Graph()
         xv = _input(graph, "x", torch.randn(2, 3))
-        out = graph.add_node(
-            DropoutOp(xv, p=0.0, training=False), [xv]
-        )
+        out = graph.add_node(BatchNormOp(xv), [xv])
         graph.set_outputs(out)
 
         with self.assertRaises(DecompositionError):

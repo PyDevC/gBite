@@ -15,6 +15,7 @@ import torch
 
 from gBite.block import CUDA_TARGET, Target, schedule
 from gBite.ir.loop import Buffer, Kernel, Program
+from gBite.passes.decompose import decompose_compute_ops
 from gBite.passes.fission import FissionPlan, plan_fission
 from gBite.passes.fusion import plan_fusion
 from gBite.shape import (
@@ -204,6 +205,19 @@ def _normalize_shape_params(items: Iterable[Any]) -> list[str]:
     return names
 
 
+def _fallback_is_empty(diagnostics: Mapping[str, Any]) -> bool:
+    """True when every reported fallback counter is zero (or absent)."""
+
+    counts = [
+        value
+        for key, value in diagnostics.items()
+        if "fallback" in key
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+    ]
+    return not counts or all(value == 0 for value in counts)
+
+
 # ---------------------------------------------------------------------------
 # Program construction helpers
 # ---------------------------------------------------------------------------
@@ -339,17 +353,26 @@ class CompiledProgram:
         shape_env: ShapeEnv | None = None,
         constants: Mapping[str, Any] | None = None,
         launcher: Callable[..., Any] | None = None,
+        diagnostics: Mapping[str, Any] | None = None,
     ) -> None:
         self.manifest = manifest
         self.kernels = tuple(kernels)
         self.shape_env = shape_env if shape_env is not None else ShapeEnv()
         self.constants = dict(constants or {})
+        self.diagnostics = dict(diagnostics or {})
         self._launcher = launcher
         self._shape_class = ShapeClass(
             tuple((name, name) for name in manifest.shape_params),
             manifest.constraints,
         )
         self.last_bindings: dict[str, int] = {}
+        self.last_inputs: tuple[Any, ...] = ()
+        self.last_buffers: dict[str, Any] = {}
+        self.graph: Any = None
+        self.fx_graph: Any = None
+        self.output_treedef: Any = None
+        self._profiler: list[tuple[str, Any, Any]] | None = None
+        self._timings: dict[str, float] | None = None
 
     # -- public ---------------------------------------------------------
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -378,12 +401,91 @@ class CompiledProgram:
             buffers[spec] = tensor
 
         self._launch(buffers, bindings)
+        self.last_inputs = tuple(inputs)
+        self.last_buffers = buffers
         outputs = tuple(
             buffers[spec.name] for spec in self.manifest.outputs
         )
+        if self.output_treedef is not None:
+            from torch.utils._pytree import tree_unflatten
+
+            return tree_unflatten(self.output_treedef, list(outputs))
         if len(outputs) == 1:
             return outputs[0]
         return outputs
+
+    # -- diagnostics ----------------------------------------------------
+    def report(
+        self, timings: Mapping[str, float] | None = None
+    ) -> dict[str, Any]:
+        """Kernel count, manifest summary, fallback state, and timings.
+
+        ``timings`` is an optional ``{kernel_name: milliseconds}`` mapping such
+        as the one returned by :meth:`profile`.
+        """
+
+        timings = dict(timings or {})
+        kernels: list[dict[str, Any]] = []
+        for spec in self.manifest.kernels:
+            entry: dict[str, Any] = {
+                "name": spec.name,
+                "grid": list(spec.grid),
+                "num_warps": spec.num_warps,
+                "num_stages": spec.num_stages,
+                "workspaces": list(spec.workspaces),
+            }
+            if spec.name in timings:
+                entry["time_ms"] = float(timings[spec.name])
+            kernels.append(entry)
+        fallback = dict(self.diagnostics)
+        return {
+            "kernel_count": len(self.manifest.kernels),
+            "kernels": kernels,
+            "fallback": fallback,
+            "fallback_empty": _fallback_is_empty(fallback),
+            "timings": timings,
+        }
+
+    def profile(
+        self,
+        *args: Any,
+        warmup: int = 5,
+        iterations: int = 20,
+    ) -> dict[str, float]:
+        """Time each kernel with CUDA events and return per-kernel milliseconds.
+
+        Returns an empty mapping on CPU.  The measurement is per launch site,
+        so a kernel name that appears twice is reported once with the summed
+        time.
+        """
+
+        if not torch.cuda.is_available():
+            return {}
+        if not args:
+            args = self.last_inputs
+        if not args:
+            return {}
+        warmup = max(0, int(warmup))
+        iterations = max(1, int(iterations))
+        for _ in range(warmup):
+            self(*args)
+        torch.cuda.synchronize()
+
+        totals: dict[str, float] = {}
+        for _ in range(iterations):
+            self._profiler = []
+            self(*args)
+            profiler = self._profiler
+            self._profiler = None
+            assert profiler is not None
+            torch.cuda.synchronize()
+            for name, start, end in profiler:
+                totals[name] = totals.get(name, 0.0) + float(
+                    start.elapsed_time(end)
+                )
+        return {
+            name: total / iterations for name, total in totals.items()
+        }
 
     # -- binding --------------------------------------------------------
     def _normalize_inputs(self, args: tuple[Any, ...]) -> list[Any]:
@@ -529,27 +631,34 @@ class CompiledProgram:
         bindings: Mapping[str, int],
         device: torch.device,
     ) -> dict[str, torch.Tensor]:
-        pool: list[tuple[BufferSpec, torch.Tensor]] = []
+        # ``pool`` tracks the *storage* lifetime, not the lifetime of whichever
+        # buffer first claimed it.  Several buffers may share one tensor, so the
+        # end is the maximum over all of them.
+        pool: list[list[Any]] = []
         result: dict[str, torch.Tensor] = {}
         for spec in specs:
             shape = tuple(_eval_dim(dim, bindings) for dim in spec.shape)
             reused: torch.Tensor | None = None
             if spec.lifetime is not None:
-                start = spec.lifetime[0]
-                for other, tensor in pool:
+                start, end = spec.lifetime
+                for entry in pool:
+                    pool_end, tensor = entry
                     if (
-                        other.lifetime is not None
-                        and other.lifetime[1] <= start
+                        pool_end is not None
+                        and pool_end < start
                         and tuple(tensor.shape) == shape
                         and tensor.dtype == spec.dtype
                         and tensor.device == device
                     ):
                         reused = tensor
+                        entry[0] = max(pool_end, end)
                         break
             if reused is None:
                 reused = torch.empty(shape, dtype=spec.dtype, device=device)
+                pool.append(
+                    [None if spec.lifetime is None else spec.lifetime[1], reused]
+                )
             result[spec.name] = reused
-            pool.append((spec, reused))
         return result
 
     # -- launch ---------------------------------------------------------
@@ -558,6 +667,7 @@ class CompiledProgram:
         buffers: Mapping[str, Any],
         bindings: Mapping[str, int],
     ) -> None:
+        profiler = self._profiler
         for lazy in self.kernels:
             manifest = self._manifest_of(lazy)
             tensor_values = [
@@ -580,6 +690,12 @@ class CompiledProgram:
             if not grid:
                 grid = (1,)
 
+            start = end = None
+            if profiler is not None:
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+
             if self._launcher is not None:
                 self._launcher(
                     lazy,
@@ -590,16 +706,20 @@ class CompiledProgram:
                     constexprs,
                     manifest,
                 )
-                continue
+            else:
+                function = lazy.get()
+                function[grid](
+                    *tensor_values,
+                    *scalar_values,
+                    **constexprs,
+                    num_warps=manifest.num_warps,
+                    num_stages=manifest.num_stages,
+                )
 
-            function = lazy.get()
-            function[grid](
-                *tensor_values,
-                *scalar_values,
-                **constexprs,
-                num_warps=manifest.num_warps,
-                num_stages=manifest.num_stages,
-            )
+            if profiler is not None:
+                assert start is not None and end is not None
+                end.record()
+                profiler.append((manifest.name, start, end))
 
     @staticmethod
     def _manifest_of(lazy: Any) -> KernelManifest:
@@ -648,6 +768,7 @@ def compile_program(
     fission_policy: Mapping[str, Any] | None = None,
     cache: Any = None,
     launcher: Callable[..., Any] | None = None,
+    diagnostics: Mapping[str, Any] | None = None,
 ) -> CompiledProgram:
     """Compile a Loop IR program (or explicit kernels) into a callable.
 
@@ -745,13 +866,34 @@ def compile_program(
             + ", ".join(sorted(input_names & output_names))
         )
 
-    return CompiledProgram(
+    global _LAST_COMPILED_PROGRAM
+    compiled = CompiledProgram(
         manifest,
         lazy,
         shape_env=env,
         constants=constants,
         launcher=launcher,
+        diagnostics=diagnostics,
     )
+    _LAST_COMPILED_PROGRAM = compiled
+    _COMPILED_PROGRAMS.append(compiled)
+    return compiled
+
+
+_LAST_COMPILED_PROGRAM: CompiledProgram | None = None
+_COMPILED_PROGRAMS: list[CompiledProgram] = []
+
+
+def last_compiled_program() -> CompiledProgram | None:
+    """Return the most recently built :class:`CompiledProgram`."""
+
+    return _LAST_COMPILED_PROGRAM
+
+
+def compiled_programs() -> tuple[CompiledProgram, ...]:
+    """Return every :class:`CompiledProgram` built in this process."""
+
+    return tuple(_COMPILED_PROGRAMS)
 
 
 def compile_graph(
@@ -780,6 +922,9 @@ def compile_graph(
         diagnostic=diagnostic,
     )
     env = shape_env if shape_env is not None else ShapeEnv()
+    decompose_compute_ops(graph, env)
+    diagnostics = dict(getattr(graph, "diagnostics", {}) or {})
+    gm._gbite_graph = graph
     naive = form_loops(graph, env)
     fused = plan_fusion(naive, env).program
     plan = plan_fission(fused, env)
@@ -792,9 +937,13 @@ def compile_graph(
         constants=resolved,
         cache=cache,
         launcher=launcher,
+        diagnostics=diagnostics,
         **kwargs,
     )
     gm._gbite_program = compiled
+    compiled.graph = graph
+    compiled.fx_graph = gm
+    compiled.output_treedef = getattr(graph, "output_treedef", None)
     return compiled
 
 
@@ -840,4 +989,6 @@ __all__ = [
     "compile_and_run",
     "compile_graph",
     "compile_program",
+    "compiled_programs",
+    "last_compiled_program",
 ]

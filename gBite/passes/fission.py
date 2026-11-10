@@ -333,6 +333,33 @@ def _layout_key(phase: Phase) -> tuple[Any, Any] | None:
     return (layout, order)
 
 
+def _parallel_extent_signature(phase: Phase) -> tuple[tuple[Any, ...], ...]:
+    """Return the extents of every parallel region in ``phase``.
+
+    A kernel is launched over one grid, so every phase in a segment must
+    iterate over the same domain shape.  Loop-variable *names* are irrelevant
+    (sibling phases are lowered independently and mapped positionally); the
+    rank and per-axis extents are what must agree.
+    """
+
+    signatures: list[tuple[Any, ...]] = []
+
+    def visit(items: Iterable[Any]) -> None:
+        for item in items:
+            if isinstance(item, Parallel):
+                signatures.append(
+                    tuple(loop_var.extent for loop_var in item.domain)
+                )
+            elif isinstance(item, (Phase, Serial, Repeat, While)):
+                visit(item.body)
+            elif isinstance(item, If):
+                visit(item.then_body)
+                visit(item.else_body)
+
+    visit(phase.body)
+    return tuple(signatures)
+
+
 # ---------------------------------------------------------------------------
 # The pass
 # ---------------------------------------------------------------------------
@@ -363,6 +390,7 @@ class FissionPass:
         self._loop_ids = 0
         segments = self._segment(self.program.body, None, False)
         segments = self._apply_layout_split(segments)
+        segments = self._apply_domain_split(segments)
         segments = self._apply_resource_split(segments)
         self._refresh_positions(segments)
         return self._build(segments)
@@ -501,6 +529,46 @@ class FissionPass:
             result.extend(self._chunks_to_segments(segment, chunks))
         return result
 
+    def _apply_domain_split(self, segments: list[_Segment]) -> list[_Segment]:
+        """Split phases that cannot share one launch grid.
+
+        Independent sibling phases are allowed in the same segment, but they
+        must have identical parallel-domain shapes.  Their loop variables have
+        different names (each phase comes from a different graph node), so the
+        Triton lowerer maps them onto the scheduled domain positionally; that
+        is only sound when rank and extents agree.  Keeping incompatible
+        domains in one kernel would either read out of bounds or silently
+        compute the wrong iteration space.
+        """
+
+        result: list[_Segment] = []
+        for segment in segments:
+            if not all(isinstance(item, Phase) for item in segment.items):
+                result.append(segment)
+                continue
+            chunks: list[list[Any]] = []
+            signature: tuple[tuple[Any, ...], ...] | None = None
+            for item in segment.items:
+                item_signature = _parallel_extent_signature(item)
+                if chunks and item_signature != signature:
+                    chunks.append([item])
+                    self._decisions.append(
+                        FissionDecision(
+                            "domain",
+                            f"{chunks[-2][-1].name}/{item.name}",
+                            "split",
+                            f"parallel-domain shape {signature!r} != "
+                            f"{item_signature!r}",
+                        )
+                    )
+                else:
+                    if not chunks:
+                        chunks.append([])
+                    chunks[-1].append(item)
+                signature = item_signature
+            result.extend(self._chunks_to_segments(segment, chunks))
+        return result
+
     def _apply_resource_split(self, segments: list[_Segment]) -> list[_Segment]:
         if self.max_kernel_buffers is None:
             return segments
@@ -606,7 +674,14 @@ class FissionPass:
 
         lifetimes: dict[str, tuple[int, int]] = {}
         for name, first in first_write.items():
-            lifetimes[name] = (first, max(last_read.get(name, first), first))
+            # A workspace must stay alive until its *last* touch, not just its
+            # last read: buffers written by several kernels would otherwise be
+            # handed to another buffer while a later kernel still writes them.
+            last = max(
+                last_read.get(name, first),
+                last_write.get(name, first),
+            )
+            lifetimes[name] = (first, last)
 
         materializations = self._materialization_decisions(
             segments,

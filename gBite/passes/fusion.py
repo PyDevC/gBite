@@ -41,6 +41,7 @@ from gBite.ir.loop import (
     While,
     buffer_usage,
 )
+from gBite.block.analysis import is_contraction_reduce
 
 
 DEFAULT_MAX_LIVE_BUFFERS = 16
@@ -193,6 +194,72 @@ def _contains_dynamic_load(value: Any) -> bool:
 
 def _contains_call(value: Any) -> bool:
     return any(isinstance(node, Call) for node in _walk_values(value))
+
+
+def _contains_contraction(value: Any) -> bool:
+    return any(
+        isinstance(node, Reduce) and is_contraction_reduce(node)
+        for node in _walk_values(value)
+    )
+
+
+def _contains_contraction_in(items: Iterable[Any]) -> bool:
+    """True when a statement sequence contains a contraction reduction."""
+
+    for item in items:
+        if isinstance(item, Assign):
+            if _contains_contraction(item.value):
+                return True
+        elif isinstance(item, Store):
+            if _contains_contraction(item.value):
+                return True
+        elif isinstance(item, (Parallel, Serial, Repeat, While)):
+            if _contains_contraction_in(item.body):
+                return True
+        elif isinstance(item, If):
+            if _contains_contraction_in(item.then_body):
+                return True
+            if _contains_contraction_in(item.else_body):
+                return True
+    return False
+
+
+def _is_contraction_operand_value(value: Any) -> bool:
+    """True when inlining ``value`` preserves a matmul operand's index lanes.
+
+    A contraction is recognized from the operand loads' last two index
+    components being loop variables.  Fusing a reshape, broadcast, or
+    elementwise producer would replace those variables with computed indices
+    and hide the contraction, so such producers stay materialized.
+    """
+
+    if not isinstance(value, Load):
+        return False
+    return all(isinstance(component, Var) for component in _as_components(value.index))
+
+
+def _contains_reduction(items: Iterable[Any]) -> bool:
+    """True when a statement sequence contains any reduction expression."""
+
+    for item in items:
+        if isinstance(item, Assign):
+            if any(isinstance(node, Reduce) for node in _walk_values(item.value)):
+                return True
+        elif isinstance(item, Store):
+            if any(
+                isinstance(node, Reduce)
+                for node in _walk_values(item.value)
+            ):
+                return True
+        elif isinstance(item, (Parallel, Serial, Repeat, While)):
+            if _contains_reduction(item.body):
+                return True
+        elif isinstance(item, If):
+            if _contains_reduction(item.then_body):
+                return True
+            if _contains_reduction(item.else_body):
+                return True
+    return False
 
 
 def _expand(value: Any, bindings: dict[str, Any], subst: dict[str, Any]) -> Any:
@@ -739,6 +806,31 @@ class FusionPass:
                     f"producer has a {node.scope!r}-scoped reduction",
                 )
 
+        contraction_producer = _contains_contraction(producer_value)
+        if contraction_producer and _contains_reduction(consumer.body):
+            raise _FusionError(
+                "contraction_reduction",
+                "fusing would nest a reduction inside a matmul epilogue; "
+                "keep the contraction kernel dot-schedulable",
+            )
+        if _contains_contraction_in(consumer.body) and _contains_reduction(
+            producer.body
+        ):
+            raise _FusionError(
+                "contraction_operand_reduction",
+                "fusing a reduction into a matmul operand hides the "
+                "contraction; keep the producer materialized",
+            )
+        if _contains_contraction_in(
+            consumer.body
+        ) and not _is_contraction_operand_value(producer_value):
+            raise _FusionError(
+                "contraction_operand_layout",
+                "fusing would replace a matmul operand load with a computed "
+                "index and hide the contraction; keep the producer "
+                "materialized",
+            )
+
         for other in _iterate_phases(items):
             if other is producer or other is consumer:
                 continue
@@ -775,6 +867,20 @@ class FusionPass:
                     "index_rank",
                     "consumer load index rank does not match the producer domain",
                 )
+            if contraction_producer:
+                # The dot lowering needs the contraction's M/N lanes to line
+                # up with the fused kernel's launch domain.  A permuted or
+                # computed read index would hide them, so keep the producer
+                # materialized instead.
+                if len(components) < 2 or not all(
+                    isinstance(component, Var)
+                    for component in components[-2:]
+                ):
+                    raise _FusionError(
+                        "contraction_layout",
+                        "consumer load index is not an identity layout; "
+                        "fusing would obscure the matmul M/N lanes",
+                    )
             subst = {
                 loop_var.name: component
                 for loop_var, component in zip(domain, components)

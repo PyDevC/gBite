@@ -304,6 +304,20 @@ class TestConfigEnumeration(unittest.TestCase):
                 estimate += config.tile_elems * 4
             self.assertLessEqual(estimate, CUDA_TARGET.max_shared_memory)
 
+    def test_reduction_configs_bound_materialized_lanes(self):
+        kernel = _reduction_kernel(output_extent=64, reduce_extent=1024)
+        configs = enumerate_configs(kernel, CUDA_TARGET)
+
+        self.assertGreater(len(configs), 0)
+        for config in configs:
+            lanes = config.tile_elems * 1024
+            threads = config.num_warps * CUDA_TARGET.warp_size
+            self.assertLessEqual(lanes, DEFAULT_CONFIG_POLICY.max_reduction_lanes)
+            self.assertLessEqual(
+                lanes,
+                threads * DEFAULT_CONFIG_POLICY.reduction_lanes_per_thread,
+            )
+
     def test_schedule_uses_config_data_not_hard_coded_tiles(self):
         kernel = _pointwise_kernel(extent=1024)
         config = ScheduleConfig(tile=(128,), num_warps=2, num_stages=1, vector_width=2)
@@ -513,8 +527,15 @@ class TestReductionSchedule(unittest.TestCase):
 
         self.assertEqual(block.domain, (DomainAxis("i", 64),))
         self.assertEqual(block.extent, 64)
-        self.assertEqual(block.tile, (64,))
-        self.assertEqual(block.grid, (1,))
+        # The default policy bounds the materialized reduction lanes, so the
+        # 64-row output tile is split across programs instead of forcing a
+        # 64x1024 block into one launch.
+        self.assertLessEqual(
+            block.tile[0] * 1024, DEFAULT_CONFIG_POLICY.max_reduction_lanes
+        )
+        self.assertEqual(
+            block.grid, ((64 + block.tile[0] - 1) // block.tile[0],)
+        )
         self.assertEqual(block.reduction.kind, "two_pass")
         self.assertEqual(block.reduction.phase, "partial")
         self.assertEqual(len(block.reduction.specs), 1)

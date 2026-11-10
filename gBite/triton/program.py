@@ -140,6 +140,17 @@ class Dot:
     input_precision: str | None = None
 
 
+@dataclass(frozen=True)
+class Zeros:
+    """A block-shaped zero tensor, used to seed a dot accumulator."""
+
+    shape: tuple[Any, ...]
+    dtype: Any = torch.float32
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shape", tuple(self.shape))
+
+
 # ---------------------------------------------------------------------------
 # Statements
 # ---------------------------------------------------------------------------
@@ -275,6 +286,8 @@ def shape_of(expr: Any) -> tuple[Any, ...]:
         left = shape_of(expr.left)
         right = shape_of(expr.right)
         return (left[0], right[-1])
+    if isinstance(expr, Zeros):
+        return tuple(expr.shape)
     if isinstance(expr, (tuple, list)):
         return tuple(shape_of(item) for item in expr)
     return ()
@@ -331,7 +344,11 @@ def expr_text(expr: Any) -> str:
         extras = ""
         if expr.acc is not None:
             extras += f", acc={expr_text(expr.acc)}"
+        if expr.input_precision is not None:
+            extras += f", precision={expr.input_precision}"
         return f"dot({expr_text(expr.left)}, {expr_text(expr.right)}{extras})"
+    if isinstance(expr, Zeros):
+        return f"zeros({expr.shape}, {expr.dtype})"
     return repr(expr)
 
 
@@ -736,6 +753,12 @@ def _expr_data(expr: Any) -> Any:
             "acc": None if expr.acc is None else _expr_data(expr.acc),
             "input_precision": expr.input_precision,
         }
+    if isinstance(expr, Zeros):
+        return {
+            "op": "zeros",
+            "shape": [_dim_data(dim) for dim in expr.shape],
+            "dtype": str(expr.dtype),
+        }
     return repr(expr)
 
 
@@ -801,6 +824,7 @@ __all__ = [
     "Unary",
     "Var",
     "Where",
+    "Zeros",
     "broadcast_shape",
     "expr_text",
     "shape_of",

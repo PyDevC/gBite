@@ -16,10 +16,13 @@ import torch
 from gBite.ir.loop import Kernel, LoopVar
 
 from .analysis import (
+    ContractionInfo,
     DimBridge,
     collect_reductions,
+    dim_data,
     dim_text,
     dtype_size,
+    find_contraction,
     kernel_domain,
     kernel_element_bytes,
     kernel_output_dtype,
@@ -171,6 +174,52 @@ def _reduction_plan(
     )
 
 
+def _contraction_attrs(
+    contraction: ContractionInfo,
+    domain: tuple[LoopVar, ...],
+    grid: tuple[Any, ...],
+) -> dict[str, Any]:
+    """Describe the dot launch grid for the Triton lowerer.
+
+    ``grid`` is the per-domain-axis grid required by :class:`BlockIR`; the
+    Triton launch grid flattens leading batch axes because Triton grids have at
+    most three dimensions.  ``grid_map`` records which domain axes each launch
+    axis covers so the lowerer can decode program ids.
+    """
+
+    rank = len(domain)
+    batch_axes = tuple(range(max(0, rank - 2)))
+    if not batch_axes:
+        launch_grid: tuple[Any, ...] = (grid[rank - 2], grid[rank - 1])
+        grid_map: tuple[tuple[int, ...], ...] = (
+            (rank - 2,),
+            (rank - 1,),
+        )
+    else:
+        batch_grid = tuple(grid[index] for index in batch_axes)
+        launch_grid = (
+            _product(batch_grid),
+            grid[rank - 2],
+            grid[rank - 1],
+        )
+        grid_map = (batch_axes, (rank - 2,), (rank - 1,))
+    return {
+        "matmul": True,
+        "contraction": {
+            "m_axis": contraction.m_axis,
+            "n_axis": contraction.n_axis,
+            "k_axis": contraction.k_axis,
+            "m_extent": dim_data(contraction.m_extent),
+            "n_extent": dim_data(contraction.n_extent),
+            "k_extent": dim_data(contraction.k_extent),
+            "left": contraction.left.buffer_name,
+            "right": contraction.right.buffer_name,
+        },
+        "launch_grid": launch_grid,
+        "grid_map": grid_map,
+    }
+
+
 def _build_block(
     kernel: Kernel,
     target: Target,
@@ -182,6 +231,7 @@ def _build_block(
 ) -> BlockIR:
     rank = len(domain)
     requested_tile = tuple(config.tile)
+    contraction = find_contraction(kernel)
 
     if rank == 0:
         per_axis = False
@@ -226,6 +276,14 @@ def _build_block(
         vector_width = 1
 
     reductions = collect_reductions(kernel.body)
+    if contraction is not None:
+        # The contraction is realized by ``tl.dot``; it is not a generic block
+        # reduction and must not seed the reduction plan.
+        reductions = tuple(
+            reduction
+            for reduction in reductions
+            if reduction is not contraction.reduce
+        )
     phase_names = kernel_phase_names(kernel)
     reduction = _reduction_plan(bridge, reductions, phase_names, extent)
 
@@ -295,6 +353,8 @@ def _build_block(
         ),
         "domain_rank": rank,
     }
+    if contraction is not None:
+        attrs.update(_contraction_attrs(contraction, domain, grid))
 
     return BlockIR(
         kernel=kernel.name,
@@ -358,9 +418,15 @@ def schedule(
             element_bytes=kernel_element_bytes(kernel),
         )
         if not candidates:
+            reductions = collect_reductions(kernel.body)
+            summary = ", ".join(
+                f"{reduction.op}:{reduction.extent!r}"
+                for reduction in reductions
+            )
             raise BlockScheduleError(
                 f"No legal config for kernel {kernel.name!r} on target "
-                f"{target.name!r}"
+                f"{target.name!r} (domain={[dim_text(dim) for dim in extents]}, "
+                f"reductions=[{summary}], phases={list(kernel_phase_names(kernel))})"
             )
 
     failures: list[str] = []

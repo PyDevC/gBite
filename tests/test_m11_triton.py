@@ -267,6 +267,43 @@ def _workspace_kernels(extent=8):
     ]
 
 
+def _workspace_lifetime_kernels(specs, extent=8):
+    """Build trivial kernels whose workspaces carry explicit lifetimes."""
+
+    x = Buffer("x", (extent,), torch.float32, role="input")
+    kernels = []
+    for name, lifetime in specs:
+        workspace = Buffer(
+            name,
+            (extent,),
+            torch.float32,
+            role="workspace",
+            lifetime=lifetime,
+        )
+        i = Var("i")
+        phase = Phase(
+            name,
+            [
+                Parallel(
+                    [LoopVar("i", extent)],
+                    [
+                        Assign("v", Load(x, (i,))),
+                        Store(workspace, (i,), Var("v")),
+                    ],
+                )
+            ],
+        )
+        kernels.append(
+            Kernel(
+                name=name,
+                body=[phase],
+                inputs=[x],
+                workspaces=[workspace],
+            )
+        )
+    return kernels
+
+
 class _Recorder:
     """A launcher hook that records calls instead of running Triton."""
 
@@ -669,13 +706,45 @@ class TestWrapper(unittest.TestCase):
             [call["manifest"].name for call in recorder.calls],
             ["first", "second"],
         )
-        def workspace_tensor(call, name):
-            names = [arg.name for arg in call["manifest"].tensor_args]
-            return call["tensors"][names.index(name)]
 
-        first_workspace = workspace_tensor(recorder.calls[0], "w1")
-        second_workspace = workspace_tensor(recorder.calls[1], "w2")
+        first_workspace = self._workspace_tensor(recorder.calls[0], "w1")
+        second_workspace = self._workspace_tensor(recorder.calls[1], "w2")
         self.assertIs(first_workspace, second_workspace)
+
+    def _workspace_tensor(self, call, name):
+        names = [arg.name for arg in call["manifest"].tensor_args]
+        return call["tensors"][names.index(name)]
+
+    def test_workspace_reuse_requires_a_strictly_dead_interval(self):
+        # w1 is last touched in kernel 1 and w2 is first written in kernel 1,
+        # so they overlap and must not share storage.
+        first, second = _workspace_lifetime_kernels(
+            [("w1", (0, 1)), ("w2", (1, 2))]
+        )
+        recorder = _Recorder()
+        compiled = compile_program(
+            kernels=[first, second], launcher=recorder
+        )
+        compiled(torch.zeros(8, dtype=torch.float32))
+        self.assertIsNot(
+            self._workspace_tensor(recorder.calls[0], "w1"),
+            self._workspace_tensor(recorder.calls[1], "w2"),
+        )
+
+    def test_workspace_reuse_tracks_the_whole_storage_lifetime(self):
+        # w1 (0, 0) and w2 (1, 3) may share storage, but w3 (2, 2) must not:
+        # the shared tensor is still live through kernel 3.
+        kernels = _workspace_lifetime_kernels(
+            [("w1", (0, 0)), ("w2", (1, 3)), ("w3", (2, 2))]
+        )
+        recorder = _Recorder()
+        compiled = compile_program(kernels=kernels, launcher=recorder)
+        compiled(torch.zeros(8, dtype=torch.float32))
+        w1 = self._workspace_tensor(recorder.calls[0], "w1")
+        w2 = self._workspace_tensor(recorder.calls[1], "w2")
+        w3 = self._workspace_tensor(recorder.calls[2], "w3")
+        self.assertIs(w1, w2)
+        self.assertIsNot(w1, w3)
 
     def test_multiple_outputs_return_a_tuple(self):
         extent = 8
@@ -748,6 +817,29 @@ class TestCompileGraph(unittest.TestCase):
         result = compiled(x)
         self.assertEqual(result.shape, (2, 3))
         self.assertGreaterEqual(len(recorder.calls), 1)
+
+    def _make_tuple_output_gm(self):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty(2, 3)
+        out = graph.call_function(torch.relu, (x,))
+        out.meta["val"] = torch.empty(2, 3)
+        graph.output((out,))
+        return torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    def test_compile_graph_preserves_tuple_output_structure(self):
+        # Dynamo emits ``output((x,))`` even for a single tensor.  Returning a
+        # bare tensor here makes the caller index the batch dimension away.
+        gm = self._make_tuple_output_gm()
+        compiled = compile_graph(
+            gm,
+            [torch.empty(2, 3)],
+            launcher=_Recorder(),
+        )
+        result = compiled(torch.randn(2, 3))
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].shape, (2, 3))
 
 
 # ---------------------------------------------------------------------------

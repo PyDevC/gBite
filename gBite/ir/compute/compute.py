@@ -21,6 +21,7 @@ from gBite.ir.tensor.common import (
     check_matmul_shapes,
     meta_from_shape_dtype,
     normalize_dim,
+    normalize_dims,
     promote_dtype,
 )
 
@@ -665,6 +666,190 @@ class LayerNormOp(_BaseComputeOp):
         return Decomposition(tuple(steps), results)
 
 
+class VarianceOp(_BaseComputeOp):
+    """Sample variance (and, via :class:`StdOp`, standard deviation).
+
+    The op exists so ``torch.var`` / ``torch.std`` have a semantics-preserving
+    decomposition instead of leaking an unsupported Tensor IR reduction into
+    loop formation.  The recipe is the textbook two-pass form and preserves
+    PyTorch's ``correction`` (``unbiased``) scaling.
+    """
+
+    def __init__(
+        self,
+        tensor: Any = None,
+        dim: Any = None,
+        keepdim: bool = False,
+        correction: Any = 1,
+        **kwargs: Any,
+    ):
+        self.tensor = tensor
+        self.dims = dim
+        self.keepdim = keepdim
+        self.correction = correction
+        for key, value in kwargs.items():
+            if not hasattr(self, key):
+                setattr(self, key, value)
+
+    # -- shape / forward ------------------------------------------------
+    def _dim(self, attrs: dict[str, Any]) -> Any:
+        return attrs.get("dim", attrs.get("dims", self.dims))
+
+    def _keepdim(self, attrs: dict[str, Any]) -> bool:
+        return bool(attrs.get("keepdim", self.keepdim))
+
+    def _correction(self, attrs: dict[str, Any]) -> int:
+        value = attrs.get("correction", self.correction)
+        if value is None:
+            return 1
+        return int(value)
+
+    def _output_shape(
+        self, shape: tuple[Any, ...], attrs: dict[str, Any]
+    ) -> tuple[Any, ...]:
+        dim = self._dim(attrs)
+        keepdim = self._keepdim(attrs)
+        if dim is None:
+            # PyTorch ignores keepdim when every dimension is reduced.
+            return ()
+        dims = normalize_dims(dim, len(shape))
+        result = list(shape)
+        if keepdim:
+            for axis in dims:
+                result[axis] = 1
+        else:
+            for axis in sorted(dims, reverse=True):
+                result.pop(axis)
+        return tuple(result)
+
+    def infer_output_meta(self, operands: list[Any], attrs: dict[str, Any]) -> list[Meta]:
+        first = _first(operands)
+        shape = _as_tuple(first.shape)
+        output = self._output_shape(shape, attrs)
+        dtype = attrs.get("dtype", getattr(self, "dtype", None))
+        if not isinstance(dtype, torch.dtype):
+            dtype = first.dtype
+        return [meta_from_shape_dtype(output, dtype, first.device)]
+
+    def _torch_reduce(self, tensor: Any, attrs: dict[str, Any], *, std: bool) -> Any:
+        dim = self._dim(attrs)
+        keepdim = self._keepdim(attrs)
+        correction = self._correction(attrs)
+        function = torch.std if std else torch.var
+        if dim is None:
+            return function(tensor, correction=correction)
+        return function(
+            tensor, dim=dim, correction=correction, keepdim=keepdim
+        )
+
+    def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
+        return self._torch_reduce(arrays[0], attrs or {}, std=False)
+
+    # -- decomposition --------------------------------------------------
+    def _reduced_count(
+        self,
+        operands: list[Any] | None,
+        attrs: dict[str, Any],
+    ) -> int | None:
+        if not operands:
+            return None
+        shape = _as_tuple(operands[0].shape)
+        dim = self._dim(attrs)
+        dims = (
+            tuple(range(len(shape)))
+            if dim is None
+            else normalize_dims(dim, len(shape))
+        )
+        total = 1
+        for axis in dims:
+            extent = shape[axis]
+            if not isinstance(extent, int) or isinstance(extent, bool):
+                return None
+            total *= int(extent)
+        return total
+
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        dim = self.dims
+        keepdim = bool(self.keepdim)
+        correction = 1 if self.correction is None else int(self.correction)
+        steps: list[DecompositionStep] = []
+
+        steps.append(
+            DecompositionStep(
+                TensorReduceOp(TensorOp.Mean, dim=dim, keepdim=True),
+                (OperandRef(0),),
+            )
+        )
+        mean = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                PointwiseOp(TensorOp.Sub), (OperandRef(0), mean)
+            )
+        )
+        centered = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                PointwiseOp(TensorOp.Mul), (centered, centered)
+            )
+        )
+        squared = ResultRef(len(steps) - 1, 0)
+
+        steps.append(
+            DecompositionStep(
+                TensorReduceOp(TensorOp.Mean, dim=dim, keepdim=keepdim),
+                (squared,),
+            )
+        )
+        result: Any = ResultRef(len(steps) - 1, 0)
+
+        if correction:
+            count = self._reduced_count(operands, {})
+            if count is None:
+                raise ValueError(
+                    "Variance decomposition needs a concrete reduced extent "
+                    f"for correction={correction}"
+                )
+            denominator = count - correction
+            if denominator <= 0:
+                # Match PyTorch's nan/inf behaviour without a division by zero.
+                scale = float("inf")
+            else:
+                scale = float(count) / float(denominator)
+            steps.append(
+                DecompositionStep(
+                    PointwiseOp(TensorOp.Mul, other=scale), (result,)
+                )
+            )
+            result = ResultRef(len(steps) - 1, 0)
+
+        return Decomposition(tuple(steps), (result,))
+
+
+class StdOp(VarianceOp):
+    """Standard deviation: ``sqrt(var(...))`` with PyTorch's correction."""
+
+    def forward(self, *arrays: Any, attrs: dict[str, Any] | None = None) -> Any:
+        return self._torch_reduce(arrays[0], attrs or {}, std=True)
+
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        variance = super().decompose(shape_env, operands)
+        steps = list(variance.steps)
+        steps.append(
+            DecompositionStep(PointwiseOp(TensorOp.Sqrt), (variance.results[0],))
+        )
+        return Decomposition(tuple(steps), (ResultRef(len(steps) - 1, 0),))
+
+
 class EmbeddingOp(_BaseComputeOp):
     def __init__(
         self,
@@ -799,3 +984,16 @@ class DropoutOp(_BaseComputeOp):
         if not self.training or self.p == 0.0:
             return arrays[0]
         return torch.nn.functional.dropout(arrays[0], self.p, True, self.inplace)
+
+    def decompose(
+        self,
+        shape_env: Any = None,
+        operands: list[Any] | None = None,
+    ) -> Decomposition:
+        # gBite targets inference: an eval-mode dropout is exactly the
+        # identity.  Stochastic training dropout would need an RNG primitive.
+        if self.training and self.p > 0.0:
+            raise ValueError(
+                "Dropout decomposition only supports inference mode"
+            )
+        return Decomposition((), (OperandRef(0),))

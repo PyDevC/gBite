@@ -291,6 +291,55 @@ class TestGraphCorpus(unittest.TestCase):
         )
         _assert_fission_matches(plan, expected, [x])
 
+    def test_sibling_phases_with_different_domains_are_split(self):
+        program = Program()
+        x = program.add_buffer("input", "x", (2, 3), torch.float32)
+        first = program.add_buffer("output", "first", (2, 3), torch.float32)
+        second = program.add_buffer("output", "second", (2, 4), torch.float32)
+        i, j = Var("i"), Var("j")
+        a, b = Var("a"), Var("b")
+        program.body = [
+            Phase(
+                "first",
+                [
+                    Parallel(
+                        [("i", 2), ("j", 3)],
+                        [
+                            Store(
+                                first,
+                                (i, j),
+                                Load(x, (i, j)),
+                            )
+                        ],
+                    )
+                ],
+            ),
+            Phase(
+                "second",
+                [
+                    Parallel(
+                        [("a", 2), ("b", 4)],
+                        [Store(second, (a, b), Const(1.0))],
+                    )
+                ],
+            ),
+        ]
+
+        plan = plan_fission(program)
+
+        self.assertEqual(plan.kernel_count, 2)
+        self.assertEqual(len(plan.kernels[0].body), 1)
+        self.assertEqual(len(plan.kernels[1].body), 1)
+        self.assertEqual(
+            [decision.kind for decision in plan.decisions].count("domain"), 1
+        )
+        value = torch.randn(2, 3)
+        _assert_fission_matches(
+            plan,
+            run_loop_ir(program, [value]),
+            [value],
+        )
+
 
 class TestWorkspacePlan(unittest.TestCase):
     def _two_chain_program(self, overlap: bool):

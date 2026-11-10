@@ -59,6 +59,10 @@ class FxGraphLowering(torch.fx.Interpreter):
         self.graph_input_names: list[str] = []
         self.graph_inputs: dict[Any, Value] = {}
         self.graph_outputs: list[Value] = []
+        # ``tree_flatten`` structure of the FX output.  Dynamo-generated graphs
+        # return a tuple even for a single tensor, and the compiled callable must
+        # reproduce that structure or the caller indexes into the tensor.
+        self.output_treedef: Any = None
         self.current_node: torch.fx.Node | None = None
         self.current_device: torch.device | None = None
         self.placeholder_idx = -1
@@ -98,6 +102,7 @@ class FxGraphLowering(torch.fx.Interpreter):
             self._region_plans = self._plan_fallback_regions()
 
         super().run(*args, **kwargs)
+        self.ir_graph.output_treedef = self.output_treedef
         self.ir_graph.set_outputs(self.graph_outputs)
         self.ir_graph.prune_dead_outputs()
         self.ir_graph.remove_dead_nodes()
@@ -402,6 +407,7 @@ class FxGraphLowering(torch.fx.Interpreter):
                     target=target,
                 )
         self.graph_outputs = outputs
+        self.output_treedef = _output_treedef(result, outputs)
         return result
 
     # ------------------------------------------------------------------
@@ -916,6 +922,31 @@ def _flatten_outputs(value: Any) -> Iterator[Any]:
             yield from _flatten_outputs(item)
     else:
         yield value
+
+
+def _output_treedef(result: Any, outputs: list[Value]) -> Any:
+    """Capture the FX output container structure, if it is reconstructible.
+
+    ``torch.fx.Interpreter.output`` returns whatever was passed to
+    ``graph.output``.  Dynamo passes a tuple (even for one tensor), so the
+    compiled callable has to return the same container instead of a bare
+    tensor.  Manual FX graphs commonly pass a single node; there the treedef is
+    a leaf and rebuilding returns the tensor unchanged.
+    """
+
+    try:
+        from torch.utils._pytree import tree_flatten
+    except Exception:  # pragma: no cover - pytree is part of torch
+        return None
+    try:
+        leaves, treedef = tree_flatten(result)
+    except Exception:  # pragma: no cover - defensive
+        return None
+    # Only trust the treedef when it visits the same leaves in the same order
+    # as the frontend's own flattening (e.g. no dict/namedtuple surprises).
+    if list(leaves) != list(outputs):
+        return None
+    return treedef
 
 
 def _collect_values(value: Any) -> tuple[Value, ...]:

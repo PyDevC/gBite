@@ -13,6 +13,7 @@ scheduling decisions made by :mod:`gBite.block.schedule`.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Iterable, Iterator
 
 import torch
@@ -164,17 +165,43 @@ def _domain_size(domain: tuple[LoopVar, ...]) -> int | None:
     return size
 
 
+def _contraction_axes(kernel: Kernel) -> tuple[str, str] | None:
+    """Return the M/N axis names of a dot-schedulable contraction, if any.
+
+    This deliberately avoids :func:`find_contraction`, which calls
+    :func:`kernel_domain`; using it here would recurse.
+    """
+
+    reductions = collect_reductions(kernel.body)
+    if len(reductions) != 1:
+        return None
+    parts = _contraction_parts(reductions[0])
+    if parts is None:
+        return None
+    _, _, _, m_axis, n_axis = parts
+    return m_axis, n_axis
+
+
 def kernel_domain(kernel: Kernel) -> tuple[LoopVar, ...]:
     """Return the launch domain for ``kernel``.
 
     Fused kernels normally have one domain shared by all phases.  If sibling
     phases disagree, the largest concrete domain wins; symbolic ties keep the
-    first domain so scheduling stays deterministic.
+    first domain so scheduling stays deterministic.  A contraction kernel is
+    special: the scheduled domain must be the one that contains the
+    contraction's M/N axes, otherwise the dot lowering cannot find its lanes.
     """
 
     domains = collect_parallel_domains(kernel.body)
     if not domains:
         return ()
+    contraction_axes = _contraction_axes(kernel)
+    if contraction_axes is not None:
+        m_axis, n_axis = contraction_axes
+        for domain in domains:
+            names = {loop_var.name for loop_var in domain}
+            if m_axis in names and n_axis in names:
+                return domain
     best = domains[0]
     best_size = _domain_size(best)
     for domain in domains[1:]:
@@ -187,6 +214,162 @@ def kernel_domain(kernel: Kernel) -> tuple[LoopVar, ...]:
 
 def kernel_rank(kernel: Kernel) -> int:
     return len(kernel_domain(kernel))
+
+
+# ---------------------------------------------------------------------------
+# Contraction discovery
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ContractionInfo:
+    """A matmul-shaped reduction discovered inside a Loop IR kernel.
+
+    A contraction is the canonical ``sum(k) left[m, k] * right[k, n]`` shape
+    emitted by ``_lower_contraction``.  It is the only reduction the Triton
+    ``tl.dot`` lowering understands; everything else keeps the generic block
+    reduction path.
+    """
+
+    reduce: Reduce
+    left: Load
+    right: Load
+    k_axis: str
+    m_axis: str
+    n_axis: str
+    m_extent: Any
+    n_extent: Any
+    k_extent: Any
+    batch_axes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "batch_axes", tuple(self.batch_axes))
+
+
+def _axis_name(value: Any) -> str | None:
+    if isinstance(value, Var):
+        return value.name
+    return None
+
+
+def _load_components(load: Load) -> tuple[Any, ...]:
+    index = load.index
+    if isinstance(index, Index):
+        return index.components
+    if isinstance(index, (tuple, list)):
+        return tuple(index)
+    return (index,)
+
+
+def _contraction_parts(
+    reduce: Reduce,
+) -> tuple[Load, Load, str, str, str] | None:
+    """Return ``(left, right, k, m, n)`` for a matmul-shaped reduce."""
+
+    if reduce.op != "sum" or reduce.scope != "block":
+        return None
+    value = reduce.value
+    if not isinstance(value, BinaryOp) or value.op != "mul":
+        return None
+    left, right = value.left, value.right
+    if not isinstance(left, Load) or not isinstance(right, Load):
+        return None
+    axes = reduce.axes
+    if len(axes) != 1 or not isinstance(axes[0], LoopVar):
+        return None
+    k_axis = axes[0].name
+    left_components = _load_components(left)
+    right_components = _load_components(right)
+    if len(left_components) < 2 or len(right_components) < 2:
+        return None
+    # The contraction axis is the single axis shared by the last two
+    # components of both operands.  Accepting the transposed forms
+    # ``(k, m)`` / ``(n, k)`` keeps a fused transpose on either operand
+    # dot-schedulable; the lowerer builds the tiles from the axis names, so
+    # component order does not matter.
+    left_a = _axis_name(left_components[-2])
+    left_b = _axis_name(left_components[-1])
+    right_a = _axis_name(right_components[-2])
+    right_b = _axis_name(right_components[-1])
+    shared = {left_a, left_b} & {right_a, right_b}
+    if len(shared) != 1:
+        return None
+    shared_axis = shared.pop()
+    if shared_axis is None or shared_axis != k_axis:
+        return None
+    m_axis = left_b if left_a == shared_axis else left_a
+    n_axis = right_b if right_a == shared_axis else right_a
+    if m_axis is None or n_axis is None:
+        return None
+    return left, right, k_axis, m_axis, n_axis
+
+
+def is_contraction_reduce(reduce: Reduce) -> bool:
+    """True when ``reduce`` is the canonical matmul contraction shape."""
+
+    return _contraction_parts(reduce) is not None
+
+
+def find_contractions(kernel: Kernel) -> tuple[ContractionInfo, ...]:
+    """Return every contraction-shaped reduction in ``kernel``."""
+
+    domain = kernel_domain(kernel)
+    extents = {axis.name: axis.extent for axis in domain}
+    found: list[ContractionInfo] = []
+    for reduce in collect_reductions(kernel.body):
+        parts = _contraction_parts(reduce)
+        if parts is None:
+            continue
+        left, right, k_axis, m_axis, n_axis = parts
+        k_extent = reduce.extent
+        if k_extent is None:
+            for axis in reduce.axes:
+                if isinstance(axis, LoopVar):
+                    k_extent = axis.extent
+        found.append(
+            ContractionInfo(
+                reduce=reduce,
+                left=left,
+                right=right,
+                k_axis=k_axis,
+                m_axis=m_axis,
+                n_axis=n_axis,
+                m_extent=extents.get(m_axis),
+                n_extent=extents.get(n_axis),
+                k_extent=k_extent,
+                batch_axes=tuple(
+                    axis.name
+                    for axis in domain
+                    if axis.name not in (m_axis, n_axis)
+                ),
+            )
+        )
+    return tuple(found)
+
+
+def find_contraction(kernel: Kernel) -> ContractionInfo | None:
+    """Return the kernel's single contraction, or ``None``.
+
+    A kernel is dot-schedulable only when its *only* semantic reduction is the
+    contraction.  Epilogue reductions would need a different schedule and are
+    rejected here so they take the generic block-reduction path.
+    """
+
+    reductions = collect_reductions(kernel.body)
+    if len(reductions) != 1:
+        return None
+    contractions = find_contractions(kernel)
+    if len(contractions) != 1:
+        return None
+    info = contractions[0]
+    domain = kernel_domain(kernel)
+    # The dot lowering assumes the canonical ``batch..., m, n`` output order
+    # emitted by loop formation.  Anything else keeps the generic reduction.
+    if len(domain) < 2:
+        return None
+    if domain[-2].name != info.m_axis or domain[-1].name != info.n_axis:
+        return None
+    return info
 
 
 def kernel_phase_names(kernel: Kernel) -> tuple[str, ...]:
@@ -353,12 +536,16 @@ class DimBridge:
 
 __all__ = [
     "BlockAnalysisError",
+    "ContractionInfo",
     "DimBridge",
     "collect_parallel_domains",
     "collect_reductions",
     "dim_data",
     "dim_text",
     "dtype_size",
+    "find_contraction",
+    "find_contractions",
+    "is_contraction_reduce",
     "kernel_domain",
     "kernel_element_bytes",
     "kernel_output_dtype",

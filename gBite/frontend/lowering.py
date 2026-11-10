@@ -25,9 +25,12 @@ from gBite.ir import (
     PointwiseOp,
     ShapeOp,
     SoftmaxOp,
+    StdOp,
+    TensorConstructOp,
     TensorIndexOp,
     TensorOp,
     TensorReduceOp,
+    VarianceOp,
 )
 
 from .routing import OpRoute, register_route
@@ -233,8 +236,22 @@ def _binary_lowering(tensor_op: TensorOp) -> Callable[..., LoweredOp]:
         attrs = dict(kwargs)
         if extra:
             attrs["extra_args"] = extra
+        # A scalar-first overload such as ``0.5 * x`` puts the constant in the
+        # first slot.  Keep the tensor as the data operand and record the
+        # constant's side so non-commutative ops (``1 - x``, ``0 < x``) keep
+        # their semantics.
+        scalar_first = False
+        if not _is_value(x) and _is_value(other):
+            x, other = other, x
+            scalar_first = True
         return LoweredOp(
-            PointwiseOp(tensor_op, x, other, inplace=inplace),
+            PointwiseOp(
+                tensor_op,
+                x,
+                other,
+                inplace=inplace,
+                scalar_first=scalar_first,
+            ),
             _operands(x, other),
             attrs,
         )
@@ -475,8 +492,6 @@ _REDUCTIONS: dict[Any, TensorOp] = {
     torch.min: TensorOp.Min,
     torch.argmax: TensorOp.ArgMax,
     torch.argmin: TensorOp.ArgMin,
-    torch.var: TensorOp.Var,
-    torch.std: TensorOp.Std,
     torch.any: TensorOp.Any,
     torch.all: TensorOp.All,
 }
@@ -496,12 +511,6 @@ if aten is not None:
             aten.min.dim: TensorOp.Min,
             aten.argmax.default: TensorOp.ArgMax,
             aten.argmin.default: TensorOp.ArgMin,
-            aten.var.default: TensorOp.Var,
-            aten.var.correction: TensorOp.Var,
-            aten.var.dim: TensorOp.Var,
-            aten.std.default: TensorOp.Std,
-            aten.std.correction: TensorOp.Std,
-            aten.std.dim: TensorOp.Std,
             aten.any.default: TensorOp.Any,
             aten.any.dim: TensorOp.Any,
             aten.all.default: TensorOp.All,
@@ -511,6 +520,190 @@ if aten is not None:
 
 for _target, _tensor_op in _REDUCTIONS.items():
     register_lowering(_target)(_reduction_lowering(_tensor_op))
+
+
+def _variance_lowering(std: bool) -> Callable[..., LoweredOp]:
+    """Lower ``torch.var`` / ``torch.std`` to a Compute IR op.
+
+    The overloads disagree on how they spell the correction: ``default`` uses
+    a boolean ``unbiased``, while ``correction`` overloads pass an integer.
+    Both are normalized to ``correction`` so the decomposition is uniform.
+    """
+
+    def lower(x: Any, *args: Any, **kwargs: Any) -> LoweredOp:
+        dim = kwargs.pop("dim", None)
+        keepdim = kwargs.pop("keepdim", False)
+        correction = kwargs.pop("correction", None)
+        unbiased = kwargs.pop("unbiased", None)
+
+        if args:
+            first = args[0]
+            if isinstance(first, bool):
+                # ``aten.var.default`` / ``aten.std.default`` pass ``unbiased``
+                # positionally; they have no ``dim`` argument.
+                if unbiased is None:
+                    unbiased = first
+            elif dim is None:
+                dim = first
+        if len(args) > 1:
+            second = args[1]
+            if isinstance(second, bool):
+                if unbiased is None:
+                    unbiased = second
+            elif isinstance(second, int):
+                if correction is None:
+                    correction = second
+        if len(args) > 2 and isinstance(args[2], bool):
+            keepdim = args[2]
+
+        if correction is None:
+            correction = 1 if (unbiased is None or unbiased) else 0
+
+        attrs = {
+            "dim": dim,
+            "keepdim": keepdim,
+            "correction": correction,
+        }
+        attrs.update(kwargs)
+        op = StdOp(x, dim, keepdim, correction) if std else VarianceOp(
+            x, dim, keepdim, correction
+        )
+        return LoweredOp(op, _operands(x), attrs)
+
+    return lower
+
+
+_VARIANCE_TARGETS: list[Any] = [torch.var, torch.std]
+if aten is not None:
+    _VARIANCE_TARGETS.extend(
+        [
+            aten.var.default,
+            aten.var.correction,
+            aten.var.dim,
+            aten.std.default,
+            aten.std.correction,
+            aten.std.dim,
+        ]
+    )
+
+for _target in _VARIANCE_TARGETS:
+    _is_std = "std" in str(_target)
+    register_lowering(_target, route=OpRoute.COMPUTE)(
+        _variance_lowering(_is_std)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tensor construction
+# ---------------------------------------------------------------------------
+
+
+def _construct_shape(size: Any) -> tuple[Any, ...]:
+    if isinstance(size, (tuple, list)):
+        return tuple(size)
+    if hasattr(size, "__len__") and not isinstance(size, (str, bytes)):
+        return tuple(size)
+    return (size,)
+
+
+def _arange_lowering(
+    start: Any = 0,
+    end: Any = None,
+    step: Any = 1,
+    **kwargs: Any,
+) -> LoweredOp:
+    if end is None:
+        start, end = 0, start
+    dtype = kwargs.pop("dtype", None)
+    device = kwargs.pop("device", None)
+    attrs = {
+        "start": start,
+        "end": end,
+        "step": step,
+        "dtype": dtype,
+        "device": device,
+    }
+    attrs.update(kwargs)
+    return LoweredOp(
+        TensorConstructOp(TensorOp.Arange, **attrs),
+        (),
+        attrs,
+    )
+
+
+def _filled_lowering(tensor_op: TensorOp) -> Callable[..., LoweredOp]:
+    def lower(*args: Any, **kwargs: Any) -> LoweredOp:
+        dtype = kwargs.pop("dtype", None)
+        device = kwargs.pop("device", None)
+        attrs: dict[str, Any] = {"dtype": dtype, "device": device}
+        if tensor_op == TensorOp.Full:
+            if args:
+                size = args[0]
+                fill_value = args[1] if len(args) > 1 else kwargs.pop(
+                    "fill_value", 0
+                )
+            else:
+                size = kwargs.pop("size", ())
+                fill_value = kwargs.pop("fill_value", 0)
+            attrs["shape"] = _construct_shape(size)
+            attrs["fill_value"] = fill_value
+        elif len(args) == 1:
+            attrs["shape"] = _construct_shape(args[0])
+        else:
+            # ``torch.zeros(2, 3)`` passes one positional size per dimension.
+            attrs["shape"] = tuple(args) or _construct_shape(
+                kwargs.pop("size", ())
+            )
+        attrs.update(kwargs)
+        return LoweredOp(TensorConstructOp(tensor_op, **attrs), (), attrs)
+
+    return lower
+
+
+_ARANGE_TARGETS: list[Any] = [torch.arange]
+_ZEROS_TARGETS: list[Any] = [torch.zeros]
+_ONES_TARGETS: list[Any] = [torch.ones]
+_FULL_TARGETS: list[Any] = [torch.full]
+if aten is not None:
+    _ARANGE_TARGETS.extend(
+        target
+        for target in (
+            getattr(aten.arange, "default", None),
+            getattr(aten.arange, "start", None),
+            getattr(aten.arange, "start_step", None),
+        )
+        if target is not None
+    )
+    _ZEROS_TARGETS.extend(
+        target
+        for target in (getattr(aten.zeros, "default", None),)
+        if target is not None
+    )
+    _ONES_TARGETS.extend(
+        target
+        for target in (getattr(aten.ones, "default", None),)
+        if target is not None
+    )
+    _FULL_TARGETS.extend(
+        target
+        for target in (getattr(aten.full, "default", None),)
+        if target is not None
+    )
+
+for _target in _ARANGE_TARGETS:
+    register_lowering(_target, route=OpRoute.TENSOR)(_arange_lowering)
+for _target in _ZEROS_TARGETS:
+    register_lowering(_target, route=OpRoute.TENSOR)(
+        _filled_lowering(TensorOp.Zeros)
+    )
+for _target in _ONES_TARGETS:
+    register_lowering(_target, route=OpRoute.TENSOR)(
+        _filled_lowering(TensorOp.Ones)
+    )
+for _target in _FULL_TARGETS:
+    register_lowering(_target, route=OpRoute.TENSOR)(
+        _filled_lowering(TensorOp.Full)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -735,3 +928,23 @@ register_method("dropout")(
         {"p": p, "training": training, "inplace": inplace},
     )
 )
+
+# Tensor methods share the semantics of their functional and aten forms.
+# Registering them here keeps ``x.mean(...)``, ``x.std(...)``, and friends on
+# the same lowering path as ``torch.mean(x, ...)``.
+for _name, _tensor_op in {
+    "mean": TensorOp.Mean,
+    "sum": TensorOp.Sum,
+    "prod": TensorOp.Prod,
+    "argmax": TensorOp.ArgMax,
+    "argmin": TensorOp.ArgMin,
+    "any": TensorOp.Any,
+    "all": TensorOp.All,
+}.items():
+    register_method(_name)(_reduction_lowering(_tensor_op))
+
+register_method("std")(_variance_lowering(True))
+register_method("var")(_variance_lowering(False))
+register_method("softmax")(softmax)
+register_method("matmul")(matmul)
+register_method("masked_fill")(_index_lowering(TensorOp.MaskedFill))

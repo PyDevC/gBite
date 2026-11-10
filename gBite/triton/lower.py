@@ -18,7 +18,11 @@ from typing import Any, Iterable, Mapping
 import torch
 
 from gBite.block import BlockIR
-from gBite.block.analysis import dim_text
+from gBite.block.analysis import (
+    ContractionInfo,
+    dim_text,
+    find_contraction,
+)
 from gBite.ir.loop import (
     Alloc,
     Assign,
@@ -51,6 +55,7 @@ from .program import (
     Cast,
     Const,
     ConstexprSpec,
+    Dot,
     ExpandDims,
     If,
     KernelManifest,
@@ -69,6 +74,7 @@ from .program import (
     Unary,
     Var,
     Where,
+    Zeros,
     shape_of,
 )
 
@@ -462,6 +468,115 @@ def _build_lane_info(block: BlockIR) -> _LaneInfo:
     return _LaneInfo(var_map, tuple(block_shape), mask, False)
 
 
+def _needs_bound_mask(extent: Any, tile: int) -> bool:
+    return not (
+        isinstance(extent, int)
+        and not isinstance(extent, bool)
+        and extent % tile == 0
+    )
+
+
+def _decode_launch_axis(
+    pid: Any,
+    axis_indices: tuple[int, ...],
+    domain: tuple[Any, ...],
+) -> dict[int, Any]:
+    """Map one flattened launch axis back to per-domain-axis indices."""
+
+    if len(axis_indices) == 1:
+        return {axis_indices[0]: pid}
+    extents = [domain[index].extent for index in axis_indices]
+    decoded: dict[int, Any] = {}
+    for position, axis_index in enumerate(axis_indices):
+        stride = _product(
+            [_dim_expr(extent) for extent in extents[position + 1 :]]
+        )
+        index = pid
+        if stride != 1:
+            index = Binary("floordiv", index, stride)
+        index = Binary("mod", index, _dim_expr(extents[position]))
+        decoded[axis_index] = index
+    return decoded
+
+
+def _build_contraction_lane_info(
+    block: BlockIR,
+    contraction: ContractionInfo,
+) -> _LaneInfo:
+    """Build dot-shaped lanes for a contraction kernel.
+
+    ``m`` is a column vector ``(BLOCK_M, 1)`` and ``n`` a row vector
+    ``(1, BLOCK_N)`` so both the loaded tiles and the stored output broadcast
+    to the 2-D dot shape.  Batch axes are scalars because they tile at one.
+    """
+
+    domain = block.domain
+    grid_map = block.attrs.get("grid_map")
+    launch_grid = block.attrs.get("launch_grid")
+    if not grid_map or not launch_grid:
+        raise TritonLoweringError(
+            f"Contraction kernel {block.kernel!r} has no launch grid; "
+            "reschedule it with a matmul config"
+        )
+
+    axis_index = {axis.name: index for index, axis in enumerate(domain)}
+    try:
+        m_index = axis_index[contraction.m_axis]
+        n_index = axis_index[contraction.n_axis]
+    except KeyError as exc:
+        raise TritonLoweringError(
+            f"Contraction axis {exc.args[0]!r} is not in the kernel domain"
+        ) from exc
+
+    pid_by_axis: dict[int, Any] = {}
+    for launch_axis, indices in enumerate(grid_map):
+        pid_by_axis.update(
+            _decode_launch_axis(
+                ProgramId(launch_axis), tuple(indices), domain
+            )
+        )
+
+    m_tile = int(block.tile[m_index])
+    n_tile = int(block.tile[n_index])
+    m_block = _next_power_of_two(m_tile)
+    n_block = _next_power_of_two(n_tile)
+
+    m_lane = _add(
+        _mul(pid_by_axis[m_index], m_tile), Arange(0, m_block)
+    )
+    n_lane = _add(
+        _mul(pid_by_axis[n_index], n_tile), Arange(0, n_block)
+    )
+
+    var_map: dict[str, Any] = {
+        axis.name: pid_by_axis[index]
+        for index, axis in enumerate(domain)
+        if index not in (m_index, n_index)
+    }
+    var_map[contraction.m_axis] = Reshape(m_lane, (m_block, 1))
+    var_map[contraction.n_axis] = Reshape(n_lane, (1, n_block))
+
+    mask_parts: list[Any] = []
+    if m_block != m_tile or _needs_bound_mask(contraction.m_extent, m_tile):
+        mask_parts.append(
+            Reshape(
+                Binary("lt", m_lane, _dim_expr(contraction.m_extent)),
+                (m_block, 1),
+            )
+        )
+    if n_block != n_tile or _needs_bound_mask(contraction.n_extent, n_tile):
+        mask_parts.append(
+            Reshape(
+                Binary("lt", n_lane, _dim_expr(contraction.n_extent)),
+                (1, n_block),
+            )
+        )
+    mask: Any = None
+    for part in mask_parts:
+        mask = part if mask is None else Binary("and", mask, part)
+    return _LaneInfo(var_map, (m_block, n_block), mask, False)
+
+
 # ---------------------------------------------------------------------------
 # Lowerer
 # ---------------------------------------------------------------------------
@@ -503,13 +618,21 @@ class TritonLowerer:
         self._body: list[Any] = []
         self._constexprs: dict[str, int] = {}
         self._emitted_locals: set[str] = set()
+        self._contraction: ContractionInfo | None = None
+        self._dot_locals: dict[int, str] = {}
 
     # -- public entry ---------------------------------------------------
     def lower(self) -> TritonKernel:
         self.block.verify()
         self._collect_symbols()
         self._collect_loop_extents()
-        self._lane = _build_lane_info(self.block)
+        self._contraction = find_contraction(self.kernel)
+        if self._contraction is not None:
+            self._lane = _build_contraction_lane_info(
+                self.block, self._contraction
+            )
+        else:
+            self._lane = _build_lane_info(self.block)
         self._collect_block_constexprs()
 
         body = self._lower_items(self.kernel.body, dict(self._lane.var_map), {})
@@ -519,6 +642,8 @@ class TritonLowerer:
             "flattened": self._lane.flattened,
             "mask": self._lane.mask is not None,
         }
+        if self._contraction is not None:
+            attrs["contraction"] = self.block.attrs.get("contraction")
         return TritonKernel(
             name=self.kernel.name,
             manifest=manifest,
@@ -555,6 +680,10 @@ class TritonLowerer:
         _dim_names(self.block.extent, self._symbols)
         for grid_dim in self.block.grid:
             _dim_names(grid_dim, self._symbols)
+        launch_grid = self.block.attrs.get("launch_grid")
+        if launch_grid:
+            for grid_dim in launch_grid:
+                _dim_names(grid_dim, self._symbols)
         for predicate in self.block.mask.predicates:
             _dim_names(predicate.bound, self._symbols)
         for spec in self.block.reduction.specs:
@@ -588,6 +717,22 @@ class TritonLowerer:
                 )
 
     def _collect_block_constexprs(self) -> None:
+        if self._contraction is not None:
+            rank = len(self.block.domain)
+            self._constexprs["BLOCK_M"] = _next_power_of_two(
+                int(self.block.tile[rank - 2])
+            )
+            self._constexprs["BLOCK_N"] = _next_power_of_two(
+                int(self.block.tile[rank - 1])
+            )
+            block_k = self.block.config.block_k
+            if block_k is None:
+                raise TritonLoweringError(
+                    f"Contraction kernel {self.kernel.name!r} has no block_k "
+                    "schedule value"
+                )
+            self._constexprs["BLOCK_K"] = _next_power_of_two(int(block_k))
+            return
         if self._lane.flattened or len(self._lane.shape) <= 1:
             if self._lane.shape:
                 self._constexprs["BLOCK"] = int(self._lane.shape[0])
@@ -653,7 +798,7 @@ class TritonLowerer:
                 ConstexprSpec(name=name, param_name=param_name, value=value)
             )
 
-        grid = tuple(self.block.grid)
+        grid = tuple(self.block.attrs.get("launch_grid") or self.block.grid)
         return KernelManifest(
             name=self.kernel.name,
             tensor_args=tuple(tensor_args),
@@ -679,6 +824,43 @@ class TritonLowerer:
             result.extend(self._lower_statement(item, env, env_shapes))
         return result
 
+    def _parallel_var_map(self, item: Parallel) -> dict[str, Any]:
+        """Map a parallel region's loop variables onto the scheduled lanes.
+
+        A kernel's phases normally share one domain, but fusion may group
+        independent sibling phases whose loop variables come from different
+        graph nodes.  Those domains have the same shape (fission guarantees
+        it) but different names, so a name lookup alone is not enough; map the
+        unknown variables positionally after validating the extent.
+        """
+
+        scheduled = self.block.domain
+        domain = item.domain
+        positional = len(domain) == len(scheduled)
+        mapping: dict[str, Any] = {}
+        for index, loop_var in enumerate(domain):
+            if loop_var.name in self._lane.var_map:
+                mapping[loop_var.name] = self._lane.var_map[loop_var.name]
+                continue
+            if positional:
+                axis = scheduled[index]
+                if (
+                    loop_var.extent == axis.extent
+                    and axis.name in self._lane.var_map
+                ):
+                    mapping[loop_var.name] = self._lane.var_map[axis.name]
+                    continue
+            if loop_var.extent == 1:
+                mapping[loop_var.name] = Const(0)
+                continue
+            raise TritonLoweringError(
+                f"Loop variable {loop_var.name!r} (extent "
+                f"{loop_var.extent!r}) is not compatible with the scheduled "
+                f"domain "
+                f"{[(axis.name, axis.extent) for axis in scheduled]!r}"
+            )
+        return mapping
+
     def _lower_statement(
         self,
         item: Any,
@@ -693,16 +875,9 @@ class TritonLowerer:
         if isinstance(item, Parallel):
             local = dict(env)
             local_shapes = dict(env_shapes)
+            mapping = self._parallel_var_map(item)
             for loop_var in item.domain:
-                if loop_var.name in self._lane.var_map:
-                    value = self._lane.var_map[loop_var.name]
-                elif loop_var.extent == 1:
-                    value = Const(0)
-                else:
-                    raise TritonLoweringError(
-                        f"Loop variable {loop_var.name!r} is not part of the "
-                        f"scheduled domain {[axis.name for axis in self.block.domain]!r}"
-                    )
+                value = mapping[loop_var.name]
                 local[loop_var.name] = value
                 local_shapes[loop_var.name] = _value_shape(value)
             return self._lower_items(item.body, local, local_shapes)
@@ -767,8 +942,11 @@ class TritonLowerer:
             return [If(condition, tuple(then_body), tuple(else_body))]
 
         if isinstance(item, Assign):
+            pre, rewritten = self._hoist_contractions(
+                item.value, env, env_shapes
+            )
             value = self._expr(
-                item.value,
+                rewritten,
                 env,
                 env_shapes,
                 mask=self._lane.mask,
@@ -778,18 +956,21 @@ class TritonLowerer:
             value_shape = _value_shape(value)
             env[item.target] = Var(emitted, shape=value_shape)
             env_shapes[item.target] = value_shape
-            return [Let(emitted, value)]
+            return pre + [Let(emitted, value)]
 
         if isinstance(item, LoopStore):
+            pre, rewritten = self._hoist_contractions(
+                item.value, env, env_shapes
+            )
             offset = self._index(item.buffer, item.index, env, env_shapes)
             value = self._expr(
-                item.value,
+                rewritten,
                 env,
                 env_shapes,
                 mask=self._lane.mask,
                 load_mask=self._lane.mask,
             )
-            return [
+            return pre + [
                 Store(
                     buffer=item.buffer_name,
                     offset=offset,
@@ -815,6 +996,247 @@ class TritonLowerer:
             )
 
         raise TritonLoweringError(f"Unsupported Loop IR statement {item!r}")
+
+    # -- contractions ---------------------------------------------------
+    def _buffer_dtype(self, name: str) -> Any:
+        for buffer in (
+            list(self.kernel.inputs)
+            + list(self.kernel.outputs)
+            + list(self.kernel.workspaces)
+        ):
+            if buffer.name == name:
+                return buffer.dtype
+        return torch.float32
+
+    def _hoist_contractions(
+        self,
+        value: Any,
+        env: dict[str, Any],
+        env_shapes: dict[str, tuple[Any, ...]],
+    ) -> tuple[list[Any], Any]:
+        """Pull the contraction reduce out of an arbitrary epilogue expression.
+
+        A fused matmul kernel stores something like ``gelu(dot(...) + bias)``.
+        Triton's ``tl.dot`` must be a statement-level value, so the reduce is
+        replaced by a bound accumulator local and emitted as a ``Let`` before
+        the epilogue.
+        """
+
+        if self._contraction is None:
+            return [], value
+        if not any(
+            node is self._contraction.reduce
+            for node in _iter_value_expressions(value)
+        ):
+            return [], value
+        pre: list[Any] = []
+        rewritten = self._hoist_value(value, env, env_shapes, pre)
+        return pre, rewritten
+
+    def _hoist_value(
+        self,
+        value: Any,
+        env: dict[str, Any],
+        env_shapes: dict[str, tuple[Any, ...]],
+        pre: list[Any],
+    ) -> Any:
+        assert self._contraction is not None
+        if value is self._contraction.reduce:
+            key = id(value)
+            name = self._dot_locals.get(key)
+            if name is None:
+                statements, name, shape = self._build_dot_loop(
+                    self._contraction, env, env_shapes
+                )
+                self._dot_locals[key] = name
+                pre.extend(statements)
+                env[name] = Var(name, shape=shape)
+                env_shapes[name] = shape
+            return LoopVarRef(name)
+        if isinstance(value, BinaryOp):
+            return BinaryOp(
+                value.op,
+                self._hoist_value(value.left, env, env_shapes, pre),
+                self._hoist_value(value.right, env, env_shapes, pre),
+            )
+        if isinstance(value, UnaryOp):
+            return UnaryOp(
+                value.op,
+                self._hoist_value(value.operand, env, env_shapes, pre),
+                dtype=value.dtype,
+            )
+        if isinstance(value, Select):
+            return Select(
+                self._hoist_value(value.condition, env, env_shapes, pre),
+                self._hoist_value(value.if_true, env, env_shapes, pre),
+                self._hoist_value(value.if_false, env, env_shapes, pre),
+            )
+        if isinstance(value, LoopReduce):
+            return LoopReduce(
+                value.axis,
+                op=value.op,
+                scope=value.scope,
+                value=self._hoist_value(value.value, env, env_shapes, pre),
+                extent=value.extent,
+                attrs=value.attrs,
+            )
+        if isinstance(value, (tuple, list)):
+            return type(value)(
+                self._hoist_value(item, env, env_shapes, pre) for item in value
+            )
+        return value
+
+    def _build_dot_loop(
+        self,
+        contraction: ContractionInfo,
+        env: Mapping[str, Any],
+        env_shapes: Mapping[str, tuple[Any, ...]],
+    ) -> tuple[list[Any], str, tuple[int, int]]:
+        rank = len(self.block.domain)
+        m_tile = int(self.block.tile[rank - 2])
+        n_tile = int(self.block.tile[rank - 1])
+        m_block = _next_power_of_two(m_tile)
+        n_block = _next_power_of_two(n_tile)
+        block_k = self.block.config.block_k
+        if block_k is None:
+            raise TritonLoweringError(
+                f"Contraction kernel {self.kernel.name!r} has no block_k"
+            )
+        block_k = _next_power_of_two(int(block_k))
+        if contraction.k_extent is None:
+            raise TritonLoweringError(
+                f"Contraction kernel {self.kernel.name!r} has no reduction "
+                "extent"
+            )
+
+        acc_name = self._local("dot_acc")
+        k_name = self._local("k")
+        left_name = self._local("dot_l")
+        right_name = self._local("dot_r")
+
+        m_col = self._lane.var_map[contraction.m_axis]
+        n_row = self._lane.var_map[contraction.n_axis]
+        m_lane = Reshape(m_col, (m_block,))
+        n_lane = Reshape(n_row, (n_block,))
+        k_lane = Binary("add", Var(k_name), Arange(0, block_k))
+
+        m_needed = m_block != m_tile or _needs_bound_mask(
+            contraction.m_extent, m_tile
+        )
+        n_needed = n_block != n_tile or _needs_bound_mask(
+            contraction.n_extent, n_tile
+        )
+        k_needed = _needs_bound_mask(contraction.k_extent, block_k)
+
+        m_mask = (
+            Reshape(
+                Binary("lt", m_lane, _dim_expr(contraction.m_extent)),
+                (m_block, 1),
+            )
+            if m_needed
+            else None
+        )
+        n_mask = (
+            Reshape(
+                Binary("lt", n_lane, _dim_expr(contraction.n_extent)),
+                (1, n_block),
+            )
+            if n_needed
+            else None
+        )
+        k_row_mask = (
+            Reshape(
+                Binary("lt", k_lane, _dim_expr(contraction.k_extent)),
+                (1, block_k),
+            )
+            if k_needed
+            else None
+        )
+        k_col_mask = (
+            Reshape(
+                Binary("lt", k_lane, _dim_expr(contraction.k_extent)),
+                (block_k, 1),
+            )
+            if k_needed
+            else None
+        )
+
+        def combine(*parts: Any) -> Any:
+            result: Any = None
+            for part in parts:
+                if part is None:
+                    continue
+                result = part if result is None else Binary("and", result, part)
+            return result
+
+        left_mask = combine(m_mask, k_row_mask)
+        right_mask = combine(k_col_mask, n_mask)
+
+        k_row = Reshape(k_lane, (1, block_k))
+        k_col = Reshape(k_lane, (block_k, 1))
+
+        left_env = dict(env)
+        left_shapes = dict(env_shapes)
+        left_env[contraction.m_axis] = m_col
+        left_env[contraction.k_axis] = k_row
+        left_shapes[contraction.m_axis] = (m_block, 1)
+        left_shapes[contraction.k_axis] = (1, block_k)
+
+        right_env = dict(env)
+        right_shapes = dict(env_shapes)
+        right_env[contraction.n_axis] = n_row
+        right_env[contraction.k_axis] = k_col
+        right_shapes[contraction.n_axis] = (1, n_block)
+        right_shapes[contraction.k_axis] = (block_k, 1)
+
+        left = self._expr(
+            contraction.left,
+            left_env,
+            left_shapes,
+            mask=left_mask,
+            load_mask=left_mask,
+            reduction_op="sum" if left_mask is not None else None,
+        )
+        right = self._expr(
+            contraction.right,
+            right_env,
+            right_shapes,
+            mask=right_mask,
+            load_mask=right_mask,
+            reduction_op="sum" if right_mask is not None else None,
+        )
+
+        dtype = self._buffer_dtype(contraction.left.buffer_name)
+        acc_dtype = (
+            torch.float32
+            if dtype in (torch.float16, torch.bfloat16)
+            else dtype
+        )
+        precision = "ieee" if dtype == torch.float32 else None
+        body = [
+            Let(left_name, left),
+            Let(right_name, right),
+            Let(
+                acc_name,
+                Dot(
+                    Var(left_name, shape=(m_block, block_k)),
+                    Var(right_name, shape=(block_k, n_block)),
+                    acc=Var(acc_name, shape=(m_block, n_block)),
+                    input_precision=precision,
+                ),
+            ),
+        ]
+        statements = [
+            Let(acc_name, Zeros((m_block, n_block), acc_dtype)),
+            Range(
+                var=k_name,
+                start=Const(0),
+                end=_dim_expr(contraction.k_extent),
+                step=Const(block_k),
+                body=tuple(body),
+            ),
+        ]
+        return statements, acc_name, (m_block, n_block)
 
     # -- expressions ----------------------------------------------------
     def _expr(

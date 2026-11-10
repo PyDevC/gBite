@@ -697,7 +697,10 @@ class LoopFormation:
                 if scalar is None:
                     scalar = node.attrs.get("other")
                 if scalar is not None and not _is_value(scalar):
-                    values.append(Const(scalar))
+                    if getattr(op, "scalar_first", False):
+                        values.insert(0, Const(scalar))
+                    else:
+                        values.append(Const(scalar))
             if len(values) != 2:
                 raise LoopLoweringError(
                     f"{node.name} ({kind.name}) requires two operands, got "

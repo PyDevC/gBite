@@ -35,6 +35,7 @@ from .program import (
     Var,
     Where,
     Dot,
+    Zeros,
 )
 
 
@@ -97,7 +98,6 @@ _BINARY_OPS: dict[str, str] = {
     "div": "/",
     "floordiv": "//",
     "mod": "%",
-    "pow": "**",
     "lt": "<",
     "le": "<=",
     "gt": ">",
@@ -108,6 +108,20 @@ _BINARY_OPS: dict[str, str] = {
     "or": "|",
     "matmul": "@",
 }
+
+
+def _tanh_expr(operand: str) -> str:
+    """Portable ``tanh`` built from ``exp``.
+
+    Some Triton builds (notably the AMD backend used by the user harness) do
+    not expose ``tl.tanh``.  This stable form only needs ``tl.exp``,
+    ``tl.abs`` and ``tl.where``, all of which are core language primitives.
+    """
+
+    return (
+        f"(tl.where({operand} >= 0, 1.0, -1.0) * "
+        f"(1.0 - 2.0 / (tl.exp(2.0 * tl.abs({operand})) + 1.0)))"
+    )
 
 
 class _Generator:
@@ -260,6 +274,13 @@ class _Generator:
             op = _BINARY_OPS.get(expression.op)
             left = self._expr(expression.left)
             right = self._expr(expression.right)
+            if expression.op == "pow":
+                return self._pow(
+                    expression.left,
+                    left,
+                    expression.right,
+                    right,
+                )
             if expression.op == "max":
                 return f"tl.maximum({left}, {right})"
             if expression.op == "min":
@@ -312,15 +333,60 @@ class _Generator:
         if isinstance(expression, Dot):
             left = self._expr(expression.left)
             right = self._expr(expression.right)
-            if expression.acc is None:
-                return f"tl.dot({left}, {right})"
-            return f"tl.dot({left}, {right}, {self._expr(expression.acc)})"
+            extras = ""
+            if expression.acc is not None:
+                extras += f", {self._expr(expression.acc)}"
+            if expression.input_precision is not None:
+                extras += f", input_precision={_literal(expression.input_precision)}"
+            return f"tl.dot({left}, {right}{extras})"
+        if isinstance(expression, Zeros):
+            shape = ", ".join(
+                self._arange_end(dim) for dim in expression.shape
+            )
+            if len(expression.shape) == 1:
+                shape += ","
+            return (
+                f"tl.zeros(({shape}), dtype={dtype_text(expression.dtype)})"
+            )
         if isinstance(expression, (tuple, list)):
             return "(" + ", ".join(self._expr(item) for item in expression) + ")"
         raise TritonCodegenError(
             f"Kernel {self.kernel.name!r} contains unsupported expression "
             f"{expression!r}"
         )
+
+    def _pow(
+        self,
+        base: Any,
+        base_text: str,
+        exponent: Any,
+        exponent_text: str,
+    ) -> str:
+        """Render ``base ** exponent`` without ``tensor.__pow__``.
+
+        Triton's ``tensor`` type does not implement ``__pow__`` in every
+        build, so small integer exponents are expanded into repeated
+        multiplication (which also preserves the sign of negative bases) and
+        anything else goes through libdevice's ``pow``.
+        """
+
+        power: int | None = None
+        if isinstance(exponent, Const) and isinstance(
+            exponent.value, int
+        ) and not isinstance(exponent.value, bool):
+            power = int(exponent.value)
+        elif isinstance(exponent, int) and not isinstance(exponent, bool):
+            power = exponent
+        if power is not None:
+            if power == 0:
+                return "1.0"
+            if power == 1:
+                return base_text
+            if 2 <= power <= 4:
+                return "(" + " * ".join([base_text] * power) + ")"
+            if power == -1:
+                return f"(1.0 / {base_text})"
+        return f"tl.math.pow({base_text}, {exponent_text})"
 
     def _unary(self, expression: Unary) -> str:
         operand = self._expr(expression.operand)
@@ -338,7 +404,7 @@ class _Generator:
         if op == "rsqrt":
             return f"tl.rsqrt({operand})"
         if op == "tanh":
-            return f"tl.tanh({operand})"
+            return _tanh_expr(operand)
         if op == "sigmoid":
             return f"tl.sigmoid({operand})"
         if op == "relu":
@@ -351,11 +417,12 @@ class _Generator:
                 f"(1.0 + tl.math.erf({operand} / 1.4142135623730951)))"
             )
         if op == "gelu_tanh":
-            return (
-                f"(0.5 * {operand} * "
-                f"(1.0 + tl.tanh(0.7978845608028654 * "
-                f"({operand} + 0.044715 * {operand} ** 3))))"
+            cubed = f"({operand} * {operand} * {operand})"
+            argument = (
+                f"(0.7978845608028654 * ({operand} + "
+                f"0.044715 * {cubed}))"
             )
+            return f"(0.5 * {operand} * (1.0 + {_tanh_expr(argument)}))"
         if op == "erf":
             return f"tl.math.erf({operand})"
         if op == "cos":

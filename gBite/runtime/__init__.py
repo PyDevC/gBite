@@ -8,6 +8,8 @@ from .wrapper import (
     compile_and_run,
     compile_graph,
     compile_program,
+    compiled_programs,
+    last_compiled_program,
 )
 
 __all__ = [
@@ -18,4 +20,6 @@ __all__ = [
     "compile_and_run",
     "compile_graph",
     "compile_program",
+    "compiled_programs",
+    "last_compiled_program",
 ]

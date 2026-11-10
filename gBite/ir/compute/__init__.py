@@ -12,6 +12,8 @@ from .compute import (
     OperandRef,
     ResultRef,
     SoftmaxOp,
+    StdOp,
+    VarianceOp,
 )
 
 __all__ = [
@@ -28,4 +30,6 @@ __all__ = [
     "LinearOp",
     "EmbeddingOp",
     "DropoutOp",
+    "VarianceOp",
+    "StdOp",
 ]

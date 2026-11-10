@@ -200,13 +200,15 @@ class TestFxGraphLowering(TestCase):
         self.assertEqual(graph.nodes[0].attrs["route"], "fallback")
         self.assertIn("sign", graph.nodes[0].op.target)
 
-    def test_bite_compile_returns_gm_and_attaches_graph(self):
+    def test_bite_compile_returns_compiled_program(self):
         from gBite import bite_compile
+        from gBite.runtime import CompiledProgram
 
         gm = make_pointwise_gm()
         result = bite_compile(gm, [_empty((2, 3))])
 
-        self.assertIs(result, gm)
+        self.assertIsInstance(result, CompiledProgram)
+        self.assertIs(gm._gbite_program, result)
         self.assertIsNotNone(gm._gbite_graph)
         self.assertIsNone(gm._gbite_error)
 
@@ -281,11 +283,19 @@ class TestExternalBertLowering(TestCase):
 
         from gBite import bite_compile
 
-        model = BERT(1000)
+        if not torch.cuda.is_available():
+            self.skipTest("gBite Triton kernels require a CUDA device")
+
+        device = torch.device("cuda")
+        model = BERT(1000).to(device)
         model.eval()
 
-        dummy_input_ids = torch.randint(0, 1000, (1, 128), dtype=torch.long)
-        dummy_segment_info = torch.zeros((1, 128), dtype=torch.long)
+        dummy_input_ids = torch.randint(
+            0, 1000, (1, 128), dtype=torch.long, device=device
+        )
+        dummy_segment_info = torch.zeros(
+            (1, 128), dtype=torch.long, device=device
+        )
         example_inputs = [dummy_input_ids, dummy_segment_info]
         compiled = torch.compile(model, backend=bite_compile)
         compiled(*example_inputs)

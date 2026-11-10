@@ -20,6 +20,7 @@ from gBite.ir.compute import (
     BatchedMatmulOp,
     BMatmulOp,
     Decomposition,
+    DropoutOp,
     EmbeddingOp,
     LayerNormOp,
     LinearOp,
@@ -27,6 +28,8 @@ from gBite.ir.compute import (
     OperandRef,
     ResultRef,
     SoftmaxOp,
+    StdOp,
+    VarianceOp,
 )
 
 
@@ -49,7 +52,10 @@ DECOMPOSITION_RULES: tuple[DecompositionRule, ...] = (
     DecompositionRule(BMatmulOp, "bmm"),
     DecompositionRule(LinearOp, "linear"),
     DecompositionRule(LayerNormOp, "layer-norm"),
+    DecompositionRule(VarianceOp, "variance"),
+    DecompositionRule(StdOp, "std"),
     DecompositionRule(EmbeddingOp, "embedding"),
+    DecompositionRule(DropoutOp, "dropout"),
 )
 
 

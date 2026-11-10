@@ -178,6 +178,23 @@ def _args(attrs: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(attrs.get("args", ()))
 
 
+def _repeat_dims(attrs: dict[str, Any], op: Any) -> tuple[Any, ...]:
+    """Normalize ``Tensor.repeat`` sizes from the method and aten forms.
+
+    The method form passes one positional integer per dimension, as in
+    ``x.repeat(1, 128, 1)``.  The aten form passes a single sequence, as in
+    ``aten.repeat(x, [1, 128, 1])``.
+    """
+
+    repeats = attrs.get("repeats", getattr(op, "repeats", None))
+    if repeats is not None:
+        return tuple(repeats)
+    args = _args(attrs)
+    if len(args) == 1 and isinstance(args[0], (tuple, list)):
+        return tuple(args[0])
+    return tuple(args)
+
+
 def _shape_target(op: Any, attrs: dict[str, Any]) -> tuple[Any, ...] | None:
     if "shape" in attrs:
         return _as_tuple(attrs["shape"])
@@ -312,6 +329,9 @@ class PointwiseOp(_BaseTensorOp):
         scalar = self.other if len(arrays) == 1 and not _is_tensor_like(self.other) else None
         operand = arrays[0]
         second = arrays[1] if len(arrays) >= 2 else scalar
+        if scalar is not None and getattr(self, "scalar_first", False):
+            # ``0.5 * x`` / ``1 - x``: the constant was written first.
+            operand, second = second, operand
 
         if op == TensorOp.Add:
             return operand + second
@@ -510,11 +530,8 @@ class ShapeOp(_BaseTensorOp):
                     )
             shape = [source if target == -1 else target for source, target in zip(aligned, sizes)]
         elif op == TensorOp.Repeat:
-            repeats = attrs.get("repeats", getattr(self, "repeats", None))
-            if repeats is None:
-                args = _args(attrs)
-                repeats = args[0] if args else None
-            if repeats is None:
+            repeats = _repeat_dims(attrs, self)
+            if not repeats:
                 raise ValueError("Repeat requires repeats")
             repeats = tuple(repeats)
             if len(repeats) < len(shape):
@@ -587,10 +604,7 @@ class ShapeOp(_BaseTensorOp):
                 sizes = args[0]
             return tensor.expand(tuple(sizes))
         if op == TensorOp.Repeat:
-            repeats = attrs.get("repeats", getattr(self, "repeats", None))
-            if repeats is None:
-                args = _args(attrs)
-                repeats = args[0]
+            repeats = _repeat_dims(attrs, self)
             return tensor.repeat(tuple(repeats))
         if op == TensorOp.Flatten:
             args = _args(attrs)

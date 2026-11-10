@@ -20,6 +20,7 @@ hf_models = {
 compilation_modes = {
     "eager": ["default"],
     "inductor": ["default", "reduce-overhead", "max-autotune"],
+    "gbite": ["default"],
 }
 
 DEFAULT_INPUT = "The capital of France is Paris."
