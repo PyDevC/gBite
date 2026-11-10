@@ -1,15 +1,16 @@
 import torch
-from transformers import AutoTokenizer, AutoModel
-
 from gBite import bite_compile
+from bert_pytorch import BERT
+from gBite.frontend import compile_trace
 
-# Loading model from huggingface
-online_tokenizer = AutoTokenizer.from_pretrained('bert-base-uncased')
-online_model = AutoModel.from_pretrained('bert-base-uncased')
+from torch.fx import symbolic_trace
+
+model = BERT(1000)
+model.eval()
 
 dummy_input_ids = torch.randint(0, 1000, (1, 128), dtype=torch.long)
-dummy_attention_mask = torch.ones((1, 128), dtype=torch.long)
-example_inputs = [dummy_input_ids, dummy_attention_mask]
+dummy_segment_info = torch.zeros((1, 128), dtype=torch.long)
+example_inputs = [dummy_input_ids, dummy_segment_info]
 
-compiled_model = torch.compile(online_model, backend=bite_compile)
-compiled_model(*example_inputs)
+compile_model = torch.compile(model, backend=bite_compile)
+compile_model(*example_inputs)
