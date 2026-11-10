@@ -23,6 +23,7 @@ import hashlib
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping
 
+from gBite.block.analysis import is_contraction_reduce
 from gBite.ir.loop import (
     Barrier,
     Buffer,
@@ -325,6 +326,52 @@ def _value_has_reduce(value: Any) -> bool:
     return False
 
 
+def _contains_contraction(items: Iterable[Any]) -> bool:
+    for item in items:
+        if isinstance(item, (Phase, Parallel, Serial, Repeat, While)):
+            if _contains_contraction(item.body):
+                return True
+        elif isinstance(item, If):
+            if (
+                _value_has_contraction(item.cond)
+                or _contains_contraction(item.then_body)
+                or _contains_contraction(item.else_body)
+            ):
+                return True
+        elif isinstance(item, Call):
+            if any(_value_has_contraction(argument) for argument in item.args):
+                return True
+        elif hasattr(item, "value") and _value_has_contraction(item.value):
+            return True
+    return False
+
+
+def _value_has_contraction(value: Any) -> bool:
+    if isinstance(value, Reduce):
+        return is_contraction_reduce(value) or _value_has_contraction(
+            value.value
+        )
+    if isinstance(value, (tuple, list)):
+        return any(_value_has_contraction(item) for item in value)
+    for name in (
+        "left",
+        "right",
+        "operand",
+        "condition",
+        "if_true",
+        "if_false",
+        "index",
+        "components",
+        "axis",
+        "extent",
+        "value",
+    ):
+        if hasattr(value, name):
+            if _value_has_contraction(getattr(value, name)):
+                return True
+    return False
+
+
 def _layout_key(phase: Phase) -> tuple[Any, Any] | None:
     layout = phase.attrs.get("layout")
     order = phase.attrs.get("order")
@@ -391,6 +438,7 @@ class FissionPass:
         segments = self._segment(self.program.body, None, False)
         segments = self._apply_layout_split(segments)
         segments = self._apply_domain_split(segments)
+        segments = self._apply_reduction_split(segments)
         segments = self._apply_resource_split(segments)
         self._refresh_positions(segments)
         return self._build(segments)
@@ -566,6 +614,59 @@ class FissionPass:
                         chunks.append([])
                     chunks[-1].append(item)
                 signature = item_signature
+            result.extend(self._chunks_to_segments(segment, chunks))
+        return result
+
+    def _apply_reduction_split(self, segments: list[_Segment]) -> list[_Segment]:
+        """Keep at most one reduction phase per launch.
+
+        A contraction kernel is dot-schedulable only when the contraction is
+        its *only* reduction.  Independent sibling phases can otherwise share
+        a launch (for example the three QKV projections, which have identical
+        domains); grouping them would make the scheduler fall back to the
+        generic block-reduction path for every one of them.  Pointwise phases
+        stay with their neighbour so epilogues still share the launch.
+
+        Only segments that mix a contraction with another reduction are
+        split, so independent generic reductions keep sharing a launch.
+        """
+
+        result: list[_Segment] = []
+        for segment in segments:
+            if not all(isinstance(item, Phase) for item in segment.items):
+                result.append(segment)
+                continue
+            chunks: list[list[Any]] = []
+            has_reduction = False
+            has_contraction = False
+            for item in segment.items:
+                item_reduction = _contains_reduce(item.body)
+                item_contraction = _contains_contraction(item.body)
+                if (
+                    chunks
+                    and has_reduction
+                    and item_reduction
+                    and (has_contraction or item_contraction)
+                ):
+                    chunks.append([item])
+                    self._decisions.append(
+                        FissionDecision(
+                            "reduction",
+                            f"{chunks[-2][-1].name}/{item.name}",
+                            "split",
+                            "a dot-schedulable contraction must be the "
+                            "kernel's only reduction; independent reductions "
+                            "become separate launches",
+                        )
+                    )
+                    has_reduction = True
+                    has_contraction = item_contraction
+                else:
+                    if not chunks:
+                        chunks.append([])
+                    chunks[-1].append(item)
+                    has_reduction = has_reduction or item_reduction
+                    has_contraction = has_contraction or item_contraction
             result.extend(self._chunks_to_segments(segment, chunks))
         return result
 

@@ -29,10 +29,12 @@ from gBite.ir.loop import (
     LoopVar,
     Parallel,
     Phase,
+    Program,
     Reduce,
     Store,
     Var,
 )
+from gBite.passes.fission import plan_fission
 from gBite.passes.fusion import _contains_contraction, _contains_reduction
 from gBite.runtime import compile_program, last_compiled_program
 from gBite.triton import (
@@ -96,6 +98,113 @@ def _matmul_kernel(
         ],
     )
     return Kernel(name=name, body=[phase], inputs=[left, right], outputs=[out])
+
+
+def _interleaved_matmul_kernel(
+    *,
+    batch=1,
+    heads=2,
+    m=32,
+    n=32,
+    k=32,
+    name="attention_scores",
+):
+    """A batched matmul whose operand transposes are already inlined.
+
+    After fusion the loads look like ``(batch, m, head, k)`` and
+    ``(batch, n, head, k)`` instead of the canonical ``(batch, m, k)`` /
+    ``(batch, k, n)``.  The head axis sits between the output axis and the
+    contraction axis, which used to hide the contraction.
+    """
+
+    left = Buffer(
+        "left", (batch, m, heads, k), torch.float32, role="input"
+    )
+    right = Buffer(
+        "right", (batch, n, heads, k), torch.float32, role="input"
+    )
+    out = Buffer(
+        "out", (batch, heads, m, n), torch.float32, role="output"
+    )
+
+    b = Var("b")
+    h = Var("h")
+    domain = [
+        LoopVar("b", batch),
+        LoopVar("h", heads),
+        LoopVar("m", m),
+        LoopVar("n", n),
+    ]
+    reduction = Reduce(
+        LoopVar("k", k),
+        op="sum",
+        scope="block",
+        value=BinaryOp(
+            "mul",
+            Load(left, (b, Var("m"), h, Var("k"))),
+            Load(right, (b, Var("n"), h, Var("k"))),
+        ),
+        extent=k,
+    )
+    phase = Phase(
+        name,
+        [
+            Parallel(
+                domain,
+                [
+                    Assign("acc", reduction),
+                    Store(
+                        out,
+                        (b, h, Var("m"), Var("n")),
+                        Var("acc"),
+                    ),
+                ],
+            )
+        ],
+    )
+    return Kernel(name=name, body=[phase], inputs=[left, right], outputs=[out])
+
+
+def _sibling_contraction_program():
+    """Two independent matmuls with identical domains, like QKV."""
+
+    program = Program()
+    x = program.add_buffer("input", "x", (32, 32), torch.float32)
+    w1 = program.add_buffer("input", "w1", (32, 32), torch.float32)
+    w2 = program.add_buffer("input", "w2", (32, 32), torch.float32)
+    y1 = program.add_buffer("output", "y1", (32, 32), torch.float32)
+    y2 = program.add_buffer("output", "y2", (32, 32), torch.float32)
+
+    def phase(name, weight, target):
+        reduction = Reduce(
+            LoopVar("k", 32),
+            op="sum",
+            scope="block",
+            value=BinaryOp(
+                "mul",
+                Load(x, (Var("m"), Var("k"))),
+                Load(weight, (Var("k"), Var("n"))),
+            ),
+            extent=32,
+        )
+        return Phase(
+            name,
+            [
+                Parallel(
+                    [LoopVar("m", 32), LoopVar("n", 32)],
+                    [
+                        Assign("acc", reduction),
+                        Store(target, (Var("m"), Var("n")), Var("acc")),
+                    ],
+                )
+            ],
+        )
+
+    program.body = [
+        phase("q", w1, y1),
+        phase("k", w2, y2),
+    ]
+    return program
 
 
 def _collect_nodes(value, found):
@@ -174,6 +283,24 @@ class TestContractionAnalysis(unittest.TestCase):
         object.__setattr__(parallel, "domain", tuple(domain))
         self.assertIsNone(find_contraction(kernel))
 
+    def test_find_contraction_accepts_interleaved_batch_layout(self):
+        kernel = _interleaved_matmul_kernel()
+        info = find_contraction(kernel)
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(
+            (info.m_axis, info.n_axis, info.k_axis), ("m", "n", "k")
+        )
+        self.assertEqual(
+            (info.m_extent, info.n_extent, info.k_extent), (32, 32, 32)
+        )
+        self.assertTrue(is_contraction_reduce(info.reduce))
+
+        block = _matmul_schedule(kernel, tile=(1, 1, 32, 32), block_k=32)
+        self.assertTrue(block.attrs.get("matmul"))
+        self.assertEqual(block.attrs["grid_map"], ((0, 1), (2,), (3,)))
+        self.assertEqual(block.reduction.specs, ())
+
     def test_kernel_domain_prefers_contraction_axes(self):
         kernel = _matmul_kernel(m=32, n=32, k=32)
         sibling_out = Buffer("sibling_out", (64, 64), torch.float32, role="workspace")
@@ -226,6 +353,25 @@ class TestMatmulScheduling(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Matmul lowering
 # ---------------------------------------------------------------------------
+
+
+class TestContractionFission(unittest.TestCase):
+    def test_sibling_contractions_become_separate_dot_kernels(self):
+        program = _sibling_contraction_program()
+        plan = plan_fission(program)
+
+        self.assertEqual(plan.kernel_count, 2)
+        self.assertTrue(
+            any(
+                decision.kind == "reduction"
+                and decision.action == "split"
+                for decision in plan.decisions
+            )
+        )
+        for kernel in plan.kernels:
+            self.assertIsNotNone(find_contraction(kernel))
+            block = schedule(kernel, CUDA_TARGET)
+            self.assertTrue(block.attrs.get("matmul"))
 
 
 class TestMatmulLowering(unittest.TestCase):

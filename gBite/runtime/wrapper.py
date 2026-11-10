@@ -354,9 +354,14 @@ class CompiledProgram:
         constants: Mapping[str, Any] | None = None,
         launcher: Callable[..., Any] | None = None,
         diagnostics: Mapping[str, Any] | None = None,
+        loop_kernels: Sequence[Any] = (),
     ) -> None:
         self.manifest = manifest
         self.kernels = tuple(kernels)
+        # The Loop IR kernels stay available for diagnostics.  ``kernels`` are
+        # the generated Triton programs, so without this a profiler cannot ask
+        # why a kernel fell back to the generic reduction path.
+        self.loop_kernels = tuple(loop_kernels)
         self.shape_env = shape_env if shape_env is not None else ShapeEnv()
         self.constants = dict(constants or {})
         self.diagnostics = dict(diagnostics or {})
@@ -874,6 +879,7 @@ def compile_program(
         constants=constants,
         launcher=launcher,
         diagnostics=diagnostics,
+        loop_kernels=kernel_list,
     )
     _LAST_COMPILED_PROGRAM = compiled
     _COMPILED_PROGRAMS.append(compiled)

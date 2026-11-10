@@ -261,10 +261,41 @@ def _load_components(load: Load) -> tuple[Any, ...]:
     return (index,)
 
 
+def _axis_names(load: Load) -> list[str | None]:
+    return [_axis_name(component) for component in _load_components(load)]
+
+
+def _adjacent_axis(names: list[str | None], k_axis: str) -> str | None:
+    """Return the operand axis next to the contraction axis.
+
+    A matmul operand is written as ``(m, k)``/``(k, m)`` or ``(k, n)``/
+    ``(n, k)``; the axis next to ``k`` is the output axis.
+    """
+
+    for position, name in enumerate(names):
+        if name != k_axis:
+            continue
+        if position > 0:
+            return names[position - 1]
+        if position + 1 < len(names):
+            return names[position + 1]
+        return None
+    return None
+
+
 def _contraction_parts(
     reduce: Reduce,
+    domain: Iterable[LoopVar] | None = None,
 ) -> tuple[Load, Load, str, str, str] | None:
-    """Return ``(left, right, k, m, n)`` for a matmul-shaped reduce."""
+    """Return ``(left, right, k, m, n)`` for a matmul-shaped reduce.
+
+    When ``domain`` is available, the canonical launch order ``batch..., m, n``
+    identifies the output axes.  That matters for fused operand layouts: a
+    multi-head score matmul can load ``(batch, m, head, k)`` and
+    ``(batch, n, head, k)`` after its operand transposes are inlined, so the
+    contraction axis is no longer adjacent to ``m``/``n``.  Without a domain
+    (the fusion gate), the output axes are inferred from the operands instead.
+    """
 
     if reduce.op != "sum" or reduce.scope != "block":
         return None
@@ -278,28 +309,48 @@ def _contraction_parts(
     if len(axes) != 1 or not isinstance(axes[0], LoopVar):
         return None
     k_axis = axes[0].name
-    left_components = _load_components(left)
-    right_components = _load_components(right)
-    if len(left_components) < 2 or len(right_components) < 2:
+    left_names = _axis_names(left)
+    right_names = _axis_names(right)
+    if len(left_names) < 2 or len(right_names) < 2:
         return None
-    # The contraction axis is the single axis shared by the last two
-    # components of both operands.  Accepting the transposed forms
-    # ``(k, m)`` / ``(n, k)`` keeps a fused transpose on either operand
-    # dot-schedulable; the lowerer builds the tiles from the axis names, so
-    # component order does not matter.
-    left_a = _axis_name(left_components[-2])
-    left_b = _axis_name(left_components[-1])
-    right_a = _axis_name(right_components[-2])
-    right_b = _axis_name(right_components[-1])
-    shared = {left_a, left_b} & {right_a, right_b}
-    if len(shared) != 1:
+    if k_axis not in left_names or k_axis not in right_names:
         return None
-    shared_axis = shared.pop()
-    if shared_axis is None or shared_axis != k_axis:
-        return None
-    m_axis = left_b if left_a == shared_axis else left_a
-    n_axis = right_b if right_a == shared_axis else right_a
-    if m_axis is None or n_axis is None:
+
+    if domain is not None:
+        axes_by_name = list(domain)
+        if len(axes_by_name) >= 2:
+            m_axis = axes_by_name[-2].name
+            n_axis = axes_by_name[-1].name
+            if (
+                not m_axis
+                or not n_axis
+                or m_axis == n_axis
+                or k_axis in (m_axis, n_axis)
+            ):
+                return None
+            # ``m`` must index the left operand and ``n`` the right one.  A
+            # true contraction never has the output axis on the wrong side.
+            if m_axis not in left_names or n_axis not in right_names:
+                return None
+            if m_axis in right_names or n_axis in left_names:
+                return None
+            return left, right, k_axis, m_axis, n_axis
+
+    # Domain-free shape check used by fusion.  The operand axes that are not
+    # shared are the two output axes; if broadcasting leaves more than one
+    # candidate per side, fall back to the axis adjacent to ``k``.
+    left_only = {
+        name for name in left_names if name and name != k_axis
+    } - {name for name in right_names if name}
+    right_only = {
+        name for name in right_names if name and name != k_axis
+    } - {name for name in left_names if name}
+    if len(left_only) == 1 and len(right_only) == 1:
+        return left, right, k_axis, left_only.pop(), right_only.pop()
+
+    m_axis = _adjacent_axis(left_names, k_axis)
+    n_axis = _adjacent_axis(right_names, k_axis)
+    if m_axis is None or n_axis is None or m_axis == n_axis:
         return None
     return left, right, k_axis, m_axis, n_axis
 
@@ -317,7 +368,7 @@ def find_contractions(kernel: Kernel) -> tuple[ContractionInfo, ...]:
     extents = {axis.name: axis.extent for axis in domain}
     found: list[ContractionInfo] = []
     for reduce in collect_reductions(kernel.body):
-        parts = _contraction_parts(reduce)
+        parts = _contraction_parts(reduce, domain)
         if parts is None:
             continue
         left, right, k_axis, m_axis, n_axis = parts

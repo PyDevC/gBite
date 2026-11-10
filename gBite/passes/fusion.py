@@ -41,7 +41,7 @@ from gBite.ir.loop import (
     While,
     buffer_usage,
 )
-from gBite.block.analysis import is_contraction_reduce
+from gBite.block.analysis import collect_parallel_domains, is_contraction_reduce
 
 
 DEFAULT_MAX_LIVE_BUFFERS = 16
@@ -813,6 +813,19 @@ class FusionPass:
                 "fusing would nest a reduction inside a matmul epilogue; "
                 "keep the contraction kernel dot-schedulable",
             )
+        if contraction_producer and _count_loads(consumer.body, buffer.name) > 1:
+            # A pointwise consumer may read the producer several times (the
+            # tanh GELU approximation is the common case: ``0.5*x*(1+tanh(
+            # ...x...))``).  Inlining the producer once per read would
+            # duplicate the contraction, and a kernel with more than one
+            # reduction is no longer dot-schedulable.  Keep the matmul
+            # materialized so it stays a single ``tl.dot`` kernel.
+            raise _FusionError(
+                "contraction_duplication",
+                "consumer reads the contraction result more than once; "
+                "inlining would duplicate the matmul and hide it from the "
+                "dot scheduler",
+            )
         if _contains_contraction_in(consumer.body) and _contains_reduction(
             producer.body
         ):
@@ -880,6 +893,25 @@ class FusionPass:
                         "contraction_layout",
                         "consumer load index is not an identity layout; "
                         "fusing would obscure the matmul M/N lanes",
+                    )
+                # The fused phase is launched over the consumer's domain, and
+                # the reduce's M/N axes become the last two read components.
+                # They must therefore *be* the consumer domain's last two
+                # axes; otherwise the fused kernel cannot be dot-scheduled.
+                fused_axes = tuple(
+                    component.name for component in components[-2:]
+                )
+                consumer_domains = collect_parallel_domains([consumer])
+                if not any(
+                    len(domain) >= 2
+                    and (domain[-2].name, domain[-1].name) == fused_axes
+                    for domain in consumer_domains
+                ):
+                    raise _FusionError(
+                        "contraction_layout",
+                        "consumer launch domain does not end with the fused "
+                        "matmul M/N axes; keep the contraction kernel "
+                        "dot-schedulable",
                     )
             subst = {
                 loop_var.name: component
