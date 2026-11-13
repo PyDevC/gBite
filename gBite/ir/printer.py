@@ -122,6 +122,9 @@ class TensorIRPrinter(Printer):
         op = self.get_TensorOp_name(node.op)
         return self.call(f"tensor.{op}", [node.tensor_like])
 
+    def visit_MatmulOp(self, node: MatmulOp) -> str:
+        return self.call("tensor.matmul", [node.x_tensor, node.y_tensor])
+
 class TensorComputeIRPrinter(TensorIRPrinter):
     def visit_SoftmaxOp(self, node: SoftmaxOp) -> str:
         return self.call("compute.softmax", [node.tensor], dims=node.dims)

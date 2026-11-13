@@ -92,12 +92,6 @@ class TensorOp(Enum):
     Sin = auto()
     Rsqrt = auto()
     FloorDiv = auto()
-    Softmax = auto()
-    LayerNorm = auto()
-    Embedding = auto()
-    Linear = auto()
-    Matmul = auto()
-    BatchMatmul = auto()
 
 class PointwiseOp:
     def __init__(
