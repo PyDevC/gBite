@@ -157,3 +157,9 @@ class TensorConstructOp:
         self.op = op
         self.tensor_like = tensor_like
         self.result: TensorType
+
+class MatmulOp:
+    def __init__(self, x_tensor: TensorType, y_tensor: TensorType):
+        self.x_tensor = x_tensor
+        self.y_tensor = y_tensor
+        self.result: TensorType

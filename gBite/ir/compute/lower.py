@@ -1,5 +1,5 @@
 from gBite.ir.builder import IRBuilder
-from gBite.ir.compute.compute import BMatmulOp, BatchNormOp, EmbeddingOp, SoftmaxOp, LinearOp, AddmmOp
+from gBite.ir.compute import BMatmulOp, BatchNormOp, EmbeddingOp, SoftmaxOp, LinearOp, AddmmOp
 from gBite.ir.func import IRFunction
 from gBite.ir.tensor import PointwiseOp, TensorOp, TensorReduceOp, TensorType, TensorIndexOp, ShapeOp, MatmulOp
 
