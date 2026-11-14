@@ -7,12 +7,6 @@ class SoftmaxOp:
         self.dims = dims
         self.result: TensorType
 
-class MatmulOp:
-    def __init__(self, x_tensor: TensorType, y_tensor: TensorType):
-        self.x_tensor = x_tensor
-        self.y_tensor = y_tensor
-        self.result: TensorType
-
 class BatchNormOp:
     def __init__(self, tensor: TensorType):
         self.tensor = tensor
