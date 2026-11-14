@@ -1,5 +1,5 @@
 # gBite
 
-gBite is a PyTorch compile backend, designed to optimize and generate Trtion kernels for performance with dynamic shapes.
+MLIR Opitimization pipeline for PyTorch models.
 
 > [!NOTE] Project is under development
