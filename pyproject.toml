@@ -7,14 +7,16 @@ name = "gbite"
 version = "0.1.0"
 description = "MLIR optimization pipeline for PyTorch models"
 requires-python = ">=3.10"
-dependencies = ["torch", "torch-mlir"]
+dependencies = ["torch"]
 
 [tool.scikit-build]
 cmake.build-type = "Release"
 wheel.packages = ["gBite"]
 build-dir = "build/{wheel_tag}"
 editable.rebuild = true
-cmake.args = [
-    "-DMLIR_DIR=/path/to/llvm-project/build/lib/cmake/mlir",
-    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
-]
+
+[tool.scikit-build.cmake.define]
+CMAKE_C_COMPILER = "clang"
+CMAKE_CXX_COMPILER = "clang++"
+MLIR_DIR="/path/to/llvm-project/build/lib/cmake/mlir"
+CMAKE_EXPORT_COMPILE_COMMANDS="ON"
