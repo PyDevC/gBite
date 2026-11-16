@@ -23,6 +23,6 @@ include_directories(${PROJECT_BINARY_DIR}/include)
 
 include(AddMLIRPython)
 
-# add_subdirectory(tools)
+add_subdirectory(tools)
 # add_subdirectory(lib)
 # add_subdirectory(gBite)  # needed for bindings
