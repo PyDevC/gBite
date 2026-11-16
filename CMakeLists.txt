@@ -32,4 +32,4 @@ add_subdirectory(${TORCH_MLIR_DIR} ${CMAKE_BINARY_DIR}/externals/torch-mlir EXCL
 
 add_subdirectory(tools)
 # add_subdirectory(lib)
-# add_subdirectory(gBite)  # needed for bindings
+add_subdirectory(gBite/runtime)  # needed for bindings
