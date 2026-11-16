@@ -8,11 +8,18 @@ target_link_libraries(gbite-opt PRIVATE
     MLIRIR
     MLIRPass
     MLIROptLib
+    MLIRTransforms
 
     # registered dialects and passes
     MLIRRegisterAllDialects
     MLIRRegisterAllExtensions
     MLIRRegisterAllPasses
+
+    # register all torch-mlir dialects and passes
+    TorchMLIRInitAll
+    TorchMLIRTorchDialect
+    TorchMLIRTorchPasses
+    StablehloRegister
 )
 
 mlir_check_all_link_libraries(gbite-opt)
