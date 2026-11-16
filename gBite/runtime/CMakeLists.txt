@@ -25,3 +25,4 @@ target_link_libraries(gbite_runtime PRIVATE
 )
 
 mlir_check_all_link_libraries(gbite_runtime)
+install(TARGETS gbite_runtime LIBRARY DESTINATION gBite)
