@@ -31,5 +31,5 @@ include_directories(${PROJECT_BINARY_DIR}/include)
 add_subdirectory(${TORCH_MLIR_DIR} ${CMAKE_BINARY_DIR}/externals/torch-mlir EXCLUDE_FROM_ALL)
 
 add_subdirectory(tools)
-# add_subdirectory(lib)
-add_subdirectory(gBite/runtime)  # needed for bindings
+add_subdirectory(lib)
+add_subdirectory(gBite/runtime)

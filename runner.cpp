@@ -1,8 +1,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
 #include <hip/hip_runtime.h>
 #include <link.h>
+#include <string_view>
+#include <unordered_map>
 
 #define HIP_CHECK(expr)                                                        \
   do {                                                                         \
@@ -49,12 +54,7 @@ static int register_rodata_cb(struct dl_phdr_info *info, size_t /*size*/,
         const ElfW(Phdr) &seg = info->dlpi_phdr[j];
         if (seg.p_type == PT_LOAD && seg.p_memsz > 0 && !(seg.p_flags & PF_X)) {
           void *addr = reinterpret_cast<void *>(info->dlpi_addr + seg.p_vaddr);
-          hipError_t err =
-              hipHostRegister(addr, seg.p_memsz, hipHostRegisterDefault);
-          fprintf(stderr,
-                  "[gBite] hipHostRegister(%p, %zu, flags=0x%x) -> %s\n", addr,
-                  static_cast<size_t>(seg.p_memsz), seg.p_flags,
-                  hipGetErrorString(err));
+          (void)hipHostRegister(addr, seg.p_memsz, hipHostRegisterDefault);
         }
       }
       return 1;
@@ -68,25 +68,37 @@ __attribute__((constructor)) static void init_gbite_gpu_memory() {
                   reinterpret_cast<void *>(&init_gbite_gpu_memory));
 }
 
-// 3. MLIR GPU runtime entry points (mgpu*)
+// Plain C ring buffer in .bss — safe to use inside ELF .init_array
+// constructors!
+static constexpr size_t kMaxLoadedModules = 64;
+static hipModule_t g_loaded_modules[kMaxLoadedModules] = {nullptr};
+static size_t g_module_slot = 0;
+
 extern "C" {
 
 void *mgpuModuleLoad(void *data, size_t /*size*/) {
+  // Evict oldest module in ring buffer so HIP never exceeds max code objects
+  if (g_loaded_modules[g_module_slot] != nullptr) {
+    (void)hipDeviceSynchronize();
+    HIP_CHECK(hipModuleUnload(g_loaded_modules[g_module_slot]));
+    g_loaded_modules[g_module_slot] = nullptr;
+  }
+
   hipModule_t module = nullptr;
   HIP_CHECK(hipModuleLoadData(&module, data));
+  g_loaded_modules[g_module_slot] = module;
+  g_module_slot = (g_module_slot + 1) % kMaxLoadedModules;
   return reinterpret_cast<void *>(module);
 }
 
-void mgpuModuleUnload(void *module) {
-  if (module)
-    HIP_CHECK(hipModuleUnload(reinterpret_cast<hipModule_t>(module)));
+void mgpuModuleUnload(void * /*module*/) {
+  // Managed by g_loaded_modules ring buffer
 }
 
 void *mgpuModuleGetFunction(void *module, const char *name) {
   hipFunction_t func = nullptr;
   HIP_CHECK(
       hipModuleGetFunction(&func, reinterpret_cast<hipModule_t>(module), name));
-  fprintf(stderr, "[gBite] Loaded kernel: %s -> %p\n", name, (void *)func);
   return reinterpret_cast<void *>(func);
 }
 
@@ -109,16 +121,12 @@ void mgpuLaunchKernel(void *func, size_t gridX, size_t gridY, size_t gridZ,
                       size_t blockX, size_t blockY, size_t blockZ,
                       size_t smemBytes, void *stream, void **params,
                       void **extra) {
-  fprintf(stderr,
-          "[gBite] Launch %p grid=(%zu,%zu,%zu) block=(%zu,%zu,%zu) smem=%zu\n",
-          func, gridX, gridY, gridZ, blockX, blockY, blockZ, smemBytes);
   HIP_CHECK(hipModuleLaunchKernel(
       reinterpret_cast<hipFunction_t>(func), static_cast<unsigned int>(gridX),
       static_cast<unsigned int>(gridY), static_cast<unsigned int>(gridZ),
       static_cast<unsigned int>(blockX), static_cast<unsigned int>(blockY),
       static_cast<unsigned int>(blockZ), static_cast<unsigned int>(smemBytes),
       reinterpret_cast<hipStream_t>(stream), params, extra));
-  HIP_CHECK(hipStreamSynchronize(reinterpret_cast<hipStream_t>(stream)));
 }
 
 void *mgpuMemAlloc(uint64_t sizeBytes, void *stream, bool /*isHostShared*/) {

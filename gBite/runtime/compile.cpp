@@ -23,6 +23,8 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
 
+#include "Conversion/ConvertMatmulToBlas.h"
+
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
 
@@ -49,6 +51,7 @@ void registerPassesOnce() {
   std::call_once(flag, [] {
     if (!mlir::PassInfo::lookup("canonicalize")) {
       mlir::registerAllPasses();
+      mlir::gbite::ConvertMatmulToBlasLibraryCallPass();
     }
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
@@ -158,7 +161,8 @@ public:
     });
 
     // Built here (not in the constructor) because chipType is only known here.
-    pipeline = "canonicalize,"
+    pipeline = "convert-matmul-to-blas,"
+               "canonicalize,"
                "one-shot-bufferize{bufferize-function-boundaries "
                "function-boundary-type-conversion=identity-layout-map},"
                "buffer-results-to-out-params,"

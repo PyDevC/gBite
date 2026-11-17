@@ -165,7 +165,7 @@ def bite_compile_mlir(
         model,
         *example_inputs,
         output_type=fx.OutputType.LINALG_ON_TENSORS,
-        func_name="bert_model",
+        func_name=model._get_name(),
     )
 
     compiler = runtime.CompileToLLVM(module)
@@ -179,4 +179,4 @@ def bite_compile_mlir(
         runner_cpp_path=runner_cpp_path,
     )
 
-    return CompiledModule(linked_so, func_name="bert_model")
+    return CompiledModule(linked_so, func_name=model._get_name())
