@@ -132,7 +132,7 @@ public:
   CompileToLLVM(mlir::ModuleOp module)
       : module(module), pm(module.getContext()) {
     registerPassesOnce();
-    module.getContext()->disableMultithreading();
+    // module.getContext()->disableMultithreading();
     prepareContext(module.getContext());
   }
 
