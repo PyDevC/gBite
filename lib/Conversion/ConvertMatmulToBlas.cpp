@@ -11,6 +11,8 @@ FailureOr<BlasBackend> parseBlasBackend(StringRef name) {
     return BlasBackend::CBlas;
   if (name == "rocblas")
     return BlasBackend::RocBlas;
+  if (name == "cublas")
+    return BlasBackend::CuBlas;
   return failure();
 }
 
@@ -91,8 +93,8 @@ struct MatmulOpToBlasLibraryCall : public ConversionPattern {
 
     // CBLAS/rocBLAS use the same enum values for row-major and no-transpose.
     Value order = constI32(101); // CblasRowMajor
-    Value transA = constI32(111); // CblasNoTrans / rocblas_operation_none
-    Value transB = constI32(111);
+    Value transA = constI32(backend == BlasBackend::CuBlas ? 0 : 111);
+    Value transB = constI32(backend == BlasBackend::CuBlas ? 0 : 111);
 
     Value M;
     if (lhsShape[0] != ShapedType::kDynamic) {
@@ -149,8 +151,8 @@ struct MatmulOpToBlasLibraryCall : public ConversionPattern {
     Value betaVal = LLVM::ConstantOp::create(rewriter, loc, f32Type,
                                              rewriter.getF32FloatAttr(0.0));
     Value alphaPtr, betaPtr;
-    if (backend == BlasBackend::RocBlas) {
-      // rocBLAS takes alpha/beta by pointer rather than by value. Stack
+    if (backend == BlasBackend::RocBlas || backend == BlasBackend::CuBlas) {
+      // rocBLAS/cuBLAS take alpha/beta by pointer rather than by value. Stack
       // (host) addresses are supported and are copied by the library.
       Value one = constI32(1);
       alphaPtr = LLVM::AllocaOp::create(rewriter, loc, ptrType, f32Type, one);
@@ -175,6 +177,10 @@ struct MatmulOpToBlasLibraryCall : public ConversionPattern {
       emitRocBlasCall(module, rewriter, loc, i32Type, ptrType, transA, transB,
                       M, N, K, alphaPtr, lhsPtr, ldA, rhsPtr, ldB, betaPtr,
                       outputPtr, ldC);
+    } else if (backend == BlasBackend::CuBlas) {
+      emitCuBlasCall(module, rewriter, loc, i32Type, ptrType, transA, transB,
+                     M, N, K, alphaPtr, lhsPtr, ldA, rhsPtr, ldB, betaPtr,
+                     outputPtr, ldC);
     } else {
       emitCBlasCall(module, rewriter, loc, i32Type, f32Type, ptrType, order,
                     transA, transB, M, N, K, alphaPtr, lhsPtr, ldA, rhsPtr,
@@ -281,6 +287,71 @@ private:
                          destroyHandle.getSymName(), ValueRange{handle});
   }
 
+  void emitCuBlasCall(ModuleOp module, PatternRewriter &rewriter, Location loc,
+                      Type i32Type, Type ptrType, Value transA, Value transB,
+                      Value M, Value N, Value K, Value alphaPtr, Value lhsPtr,
+                      Value ldA, Value rhsPtr, Value ldB, Value betaPtr,
+                      Value outputPtr, Value ldC) const {
+    // cublasHandle_t is an opaque pointer; cublasOperation_t and int are 32-bit;
+    // cublasStatus_t is a 32-bit enum.
+    LLVM::LLVMFuncOp createHandle =
+        getOrCreateFunc(module, rewriter, "cublasCreate_v2",
+                        TypeRange{ptrType}, i32Type);
+    LLVM::LLVMFuncOp sgemm = getOrCreateFunc(
+        module, rewriter, "cublasSgemm_v2",
+        TypeRange{ptrType, i32Type, i32Type, i32Type, i32Type, i32Type, ptrType,
+                  ptrType, i32Type, ptrType, i32Type, ptrType, ptrType, i32Type},
+        i32Type);
+    LLVM::LLVMFuncOp destroyHandle =
+        getOrCreateFunc(module, rewriter, "cublasDestroy_v2",
+                        TypeRange{ptrType}, i32Type);
+
+    Value oneForHandle = LLVM::ConstantOp::create(
+        rewriter, loc, i32Type, rewriter.getI32IntegerAttr(1));
+    Value handleSlot =
+        LLVM::AllocaOp::create(rewriter, loc, ptrType, ptrType, oneForHandle);
+    LLVM::CallOp::create(rewriter, loc, TypeRange{i32Type},
+                         createHandle.getSymName(), ValueRange{handleSlot});
+    Value handle = LLVM::LoadOp::create(rewriter, loc, ptrType, handleSlot);
+
+    // Run cuBLAS on an explicit stream and wait for it before returning. Each
+    // MLIR GPU kernel may use its own stream, so synchronize to preserve
+    // ordering with subsequent kernels reading the GEMM output.
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    LLVM::LLVMFuncOp streamCreate =
+        getOrCreateFunc(module, rewriter, "mgpuStreamCreate", {}, ptrType);
+    LLVM::LLVMFuncOp setStream =
+        getOrCreateFunc(module, rewriter, "cublasSetStream_v2",
+                        TypeRange{ptrType, ptrType}, i32Type);
+    LLVM::LLVMFuncOp streamSync =
+        getOrCreateFunc(module, rewriter, "mgpuStreamSynchronize",
+                        TypeRange{ptrType}, voidType);
+    LLVM::LLVMFuncOp streamDestroy =
+        getOrCreateFunc(module, rewriter, "mgpuStreamDestroy",
+                        TypeRange{ptrType}, voidType);
+    Value stream = LLVM::CallOp::create(rewriter, loc, TypeRange{ptrType},
+                                        streamCreate.getSymName())
+                       .getResult();
+    LLVM::CallOp::create(rewriter, loc, TypeRange{i32Type},
+                         setStream.getSymName(), ValueRange{handle, stream});
+
+    // torch-mlir produces row-major matrices; cuBLAS is column-major.
+    // Computing C_row = A_row * B_row is equivalent to
+    // C_col = B_col * A_col, so swap M/N and A/B (leading dimensions move
+    // with their matrices).
+    SmallVector<Value, 14> args = {handle, transA, transB, N,      M,
+                                   K,      alphaPtr, rhsPtr, ldB,   lhsPtr,
+                                   ldA,    betaPtr, outputPtr, ldC};
+    LLVM::CallOp::create(rewriter, loc, TypeRange{i32Type}, sgemm.getSymName(),
+                         args);
+    LLVM::CallOp::create(rewriter, loc, TypeRange{}, streamSync.getSymName(),
+                         ValueRange{stream});
+    LLVM::CallOp::create(rewriter, loc, TypeRange{}, streamDestroy.getSymName(),
+                         ValueRange{stream});
+    LLVM::CallOp::create(rewriter, loc, TypeRange{i32Type},
+                         destroyHandle.getSymName(), ValueRange{handle});
+  }
+
   BlasBackend backend;
 };
 
@@ -314,6 +385,11 @@ void ConvertMatmulToBlasLibraryCallPass::runOnOperation() {
 
 void ConvertMatmulToRocBlasLibraryCallPass::runOnOperation() {
   if (failed(runConvertMatmulToBlas(getOperation(), BlasBackend::RocBlas)))
+    signalPassFailure();
+}
+
+void ConvertMatmulToCuBlasLibraryCallPass::runOnOperation() {
+  if (failed(runConvertMatmulToBlas(getOperation(), BlasBackend::CuBlas)))
     signalPassFailure();
 }
 

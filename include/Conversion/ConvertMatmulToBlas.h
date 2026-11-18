@@ -14,6 +14,7 @@ namespace gbite {
 enum class BlasBackend {
   CBlas,   // CBLAS / OpenBLAS (host, cblas_sgemm)
   RocBlas, // AMD GPU ROCm (rocblas_sgemm)
+  CuBlas,  // NVIDIA CUDA (cublasSgemm_v2)
 };
 
 /// Parse a backend name. Returns failure for unknown names.
@@ -60,6 +61,28 @@ private:
 
   StringRef getDescription() const final {
     return "Convert linalg.matmul operations to rocblas_sgemm calls";
+  }
+};
+
+/// Convert linalg.matmul to cublasSgemm_v2 calls.
+struct ConvertMatmulToCuBlasLibraryCallPass
+    : public PassWrapper<ConvertMatmulToCuBlasLibraryCallPass,
+                         OperationPass<mlir::ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(
+      ConvertMatmulToCuBlasLibraryCallPass)
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<LLVM::LLVMDialect, func::FuncDialect, memref::MemRefDialect,
+                    arith::ArithDialect>();
+  }
+
+private:
+  void runOnOperation() override;
+
+  StringRef getArgument() const final { return "convert-matmul-to-cublas"; }
+
+  StringRef getDescription() const final {
+    return "Convert linalg.matmul operations to cublasSgemm_v2 calls";
   }
 };
 
