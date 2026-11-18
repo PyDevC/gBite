@@ -11,6 +11,10 @@ attn_heads = 12
 seq_len = 128
 batch_size = 2
 
+device = "rocm" if torch.version.hip else "cuda"
+chipset = "gfx1101" if torch.version.hip else "sm_89"
+blas_backend = "rocblas" if torch.version.hip else "cublas"
+
 model = BERT(
     vocab_size=vocab_size,
     hidden=hidden_size,
@@ -26,8 +30,9 @@ example_inputs = [input_ids, segment_info]
 compiled = bite_compile_mlir(
     model,
     example_inputs,
-    device="rocm",
-    chipset="gfx1101",
+    device=device,
+    chipset=chipset,
+    blas_backend=blas_backend
 )
 
 gpu_inputs = [t.to("cuda") for t in example_inputs]
