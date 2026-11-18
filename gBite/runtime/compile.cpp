@@ -71,6 +71,12 @@ void registerPassesOnce() {
             mlir::gbite::ConvertMatmulToRocBlasLibraryCallPass>();
       });
     }
+    if (!mlir::PassInfo::lookup("convert-matmul-to-cublas")) {
+      mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+        return std::make_unique<
+            mlir::gbite::ConvertMatmulToCuBlasLibraryCallPass>();
+      });
+    }
     if (!mlir::PassInfo::lookup("register-gpu-host-memory")) {
       mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
         return std::make_unique<mlir::gbite::RegisterGpuHostMemoryPass>();
@@ -174,13 +180,19 @@ public:
     if (blasBackend != "none") {
       backend = mlir::gbite::parseBlasBackend(blasBackend);
       if (mlir::failed(backend))
-        throw std::runtime_error("unsupported BLAS backend '" + blasBackend +
-                                 "'; expected 'cblas', 'rocblas' or 'none'");
+        throw std::runtime_error(
+            "unsupported BLAS backend '" + blasBackend +
+            "'; expected 'cblas', 'rocblas', 'cublas' or 'none'");
     }
 #ifdef GBITE_CUDA_RUNTIME
-    if (blasBackend != "none")
+    if (blasBackend != "none" && blasBackend != "cublas")
       throw std::runtime_error(
-          "no GPU BLAS pass for CUDA yet; use blas_backend='none'");
+          "unsupported BLAS backend for CUDA '" + blasBackend +
+          "'; use blas_backend='cublas' or 'none'");
+#elif defined(GBITE_ROCM_RUNTIME)
+    if (blasBackend == "cublas")
+      throw std::runtime_error(
+          "unsupported BLAS backend for ROCm 'cublas'; use 'rocblas' or 'none'");
 #endif
 
     std::string supportedDevice = "cpu";
@@ -222,11 +234,15 @@ public:
                     mlir::UnitAttr::get(func.getContext()));
     });
 
-    std::string matmulPass =
-        blasBackend == "none" ? "canonicalize"
-                              : (*backend == mlir::gbite::BlasBackend::RocBlas
-                                     ? "convert-matmul-to-rocblas"
-                                     : "convert-matmul-to-blas");
+    std::string matmulPass = "canonicalize";
+    if (blasBackend != "none") {
+      if (*backend == mlir::gbite::BlasBackend::RocBlas)
+        matmulPass = "convert-matmul-to-rocblas";
+      else if (*backend == mlir::gbite::BlasBackend::CuBlas)
+        matmulPass = "convert-matmul-to-cublas";
+      else
+        matmulPass = "convert-matmul-to-blas";
+    }
     pipeline = "canonicalize,"
                "one-shot-bufferize{bufferize-function-boundaries "
                "function-boundary-type-conversion=identity-layout-map}," +
@@ -247,6 +263,7 @@ public:
                "register-gpu-host-memory,"
 #ifdef GBITE_CUDA_RUNTIME
                "gpu.module(convert-scf-to-cf,"
+               "math-expand-ops,"
                "convert-gpu-to-nvvm{index-bitwidth=0 "
                "use-bare-ptr-memref-call-conv}),"
                "nvvm-attach-target{chip=" +
@@ -353,6 +370,8 @@ private:
 #endif
     if (blas == "rocblas")
       libs.push_back(GBITE_ROCBLAS_LIB);
+    else if (blas == "cublas")
+      libs.push_back(GBITE_CUBLAS_LIB);
     else if (blas == "cblas")
       libs.push_back("libopenblas.so.0");
     return libs;
