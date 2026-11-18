@@ -17,11 +17,45 @@ else()
   set(_gbite_target_lib MLIRROCDLTarget)
 endif()
 
-nanobind_add_module(gbite_runtime compile.cpp)
+set(GBITE_ROCM_ROOT "$ENV{ROCM_PATH}" CACHE PATH "ROCm install root")
+if(NOT GBITE_ROCM_ROOT)
+  set(GBITE_ROCM_ROOT "$ENV{ROCM_PATH}" CACHE PATH "ROCm install root" FORCE)
+endif()
+if(NOT GBITE_ROCM_ROOT)
+  set(GBITE_ROCM_ROOT /opt/rocm)
+endif()
+get_filename_component(_gbite_llvm_lib "${MLIR_DIR}/../.." ABSOLUTE)
+
+if(GBITE_GPU_RUNTIME STREQUAL "cuda")
+  find_library(GBITE_MLIR_RUNTIME_LIB mlir_cuda_runtime
+    HINTS "${_gbite_llvm_lib}" "${LLVM_LIBRARY_DIR}" REQUIRED)
+  find_package(CUDAToolkit REQUIRED)
+  set(GBITE_DEVICE_LIB_PATH "")
+  set(GBITE_ROCBLAS_LIB_PATH "")
+else()
+  find_library(GBITE_MLIR_RUNTIME_LIB mlir_rocm_runtime
+    HINTS "${_gbite_llvm_lib}" "${LLVM_LIBRARY_DIR}" REQUIRED)
+  find_package(hip CONFIG REQUIRED HINTS "${GBITE_ROCM_ROOT}")
+  get_filename_component(GBITE_ROCM_ROOT "${hip_DIR}/../../.." ABSOLUTE)
+  if(GBITE_ROCBLAS_LIB_PATH AND
+     NOT GBITE_ROCBLAS_LIB_PATH MATCHES "^${GBITE_ROCM_ROOT}/")
+    unset(GBITE_ROCBLAS_LIB_PATH CACHE)
+  endif()
+  find_library(GBITE_ROCBLAS_LIB_PATH rocblas
+    HINTS "${GBITE_ROCM_ROOT}/lib" REQUIRED)
+endif()
+
+nanobind_add_module(gbite_runtime compile.cpp runtime.cpp)
+target_compile_definitions(gbite_runtime PRIVATE
+  GBITE_MLIR_RUNTIME_LIB="${GBITE_MLIR_RUNTIME_LIB}"
+  GBITE_ROCBLAS_LIB="${GBITE_ROCBLAS_LIB_PATH}")
 if(GBITE_GPU_RUNTIME STREQUAL "cuda")
   target_compile_definitions(gbite_runtime PRIVATE GBITE_CUDA_RUNTIME)
+  target_link_libraries(gbite_runtime PRIVATE CUDA::cudart)
 else()
-  target_compile_definitions(gbite_runtime PRIVATE GBITE_ROCM_RUNTIME)
+  target_compile_definitions(gbite_runtime PRIVATE
+    GBITE_ROCM_RUNTIME GBITE_DEVICE_LIB="$<TARGET_FILE:hip::amdhip64>")
+  target_link_libraries(gbite_runtime PRIVATE hip::host)
 endif()
 llvm_map_components_to_libnames(llvm_libs
   support
