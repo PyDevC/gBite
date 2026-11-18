@@ -1,9 +1,4 @@
-import ctypes
 import os
-import shutil
-import subprocess
-import sys
-import tempfile
 from pathlib import Path
 
 
@@ -73,45 +68,3 @@ def find_mlir_runtime_lib(device: str) -> Path:
     raise FileNotFoundError(
         f"Could not find {lib_name}. Set LD_LIBRARY_PATH to your LLVM/MLIR build lib directory."
     )
-
-
-def build_shared_lib(
-    obj_bytes: bytes,
-    output_so: str | Path = "bert_model.so",
-    device: str = "rocm",
-) -> Path:
-    """Link raw ELF object bytes into a shared library (.so) against MLIR's GPU runtime."""
-    output_so = Path(output_so).resolve()
-    runtime_lib = find_mlir_runtime_lib(device)
-    runtime_dir = runtime_lib.parent
-    runtime_flag = (
-        "-lmlir_rocm_runtime" if device == "rocm" else "-lmlir_cuda_runtime"
-    )
-
-    compiler = shutil.which("gcc") or shutil.which("clang")
-    if not compiler:
-        raise RuntimeError("Neither 'gcc' nor 'clang' was found in PATH.")
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        obj_path = Path(tmpdir) / "module.o"
-        obj_path.write_bytes(obj_bytes)
-
-        cmd = [
-            compiler,
-            "-shared",
-            "-fPIC",
-            str(obj_path),
-            f"-L{runtime_dir}",
-            f"-Wl,-rpath,{runtime_dir}",
-            runtime_flag,
-            "-o",
-            str(output_so),
-        ]
-
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"Failed to link {output_so}:\nCommand: {' '.join(cmd)}\nStderr:\n{res.stderr}"
-            )
-
-    return output_so

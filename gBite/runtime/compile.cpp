@@ -4,7 +4,10 @@
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMPass.h"
 #include "mlir/ExecutionEngine/ExecutionEngine.h"
 #include "mlir/ExecutionEngine/OptUtils.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/InitAllExtensions.h"
 #include "mlir/InitAllPasses.h"
@@ -13,45 +16,59 @@
 #include "mlir/Target/LLVMIR/Dialect/All.h"
 #include "mlir/Target/LLVMIR/Export.h"
 
-#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
-#include "llvm/Support/SmallVectorMemoryBuffer.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
 
 #include "Conversion/ConvertMatmulToBlas.h"
+#include "Conversion/RegisterGpuHostMemory.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
 
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <vector>
 
 namespace nb = nanobind;
 
-#define GBITE_ROCM_RUNTIME
-#ifdef GBITE_CUDA_RUNTIME
-#define GBITE
-#elif defined(GBITE_ROCM_RUNTIME)
-#define GBITE
-#endif // GBITE_CUDA_RUNTIME / GBITE_ROCM_RUNTIME
+#if !defined(GBITE_CUDA_RUNTIME) && !defined(GBITE_ROCM_RUNTIME)
+#error "define exactly one of GBITE_CUDA_RUNTIME or GBITE_ROCM_RUNTIME"
+#endif
 
 namespace {
 
-// Process-wide, once: pass names must be in the registry before
-// parsePassPipeline, and LLVM targets before TargetRegistry lookups.
 void registerPassesOnce() {
   static std::once_flag flag;
   std::call_once(flag, [] {
-    if (!mlir::PassInfo::lookup("canonicalize")) {
+    if (!mlir::PassInfo::lookup("canonicalize"))
       mlir::registerAllPasses();
-      mlir::gbite::ConvertMatmulToBlasLibraryCallPass();
+    if (!mlir::PassInfo::lookup("convert-matmul-to-blas")) {
+      mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+        return std::make_unique<
+            mlir::gbite::ConvertMatmulToBlasLibraryCallPass>();
+      });
+    }
+    if (!mlir::PassInfo::lookup("convert-matmul-to-rocblas")) {
+      mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+        return std::make_unique<
+            mlir::gbite::ConvertMatmulToRocBlasLibraryCallPass>();
+      });
+    }
+    if (!mlir::PassInfo::lookup("register-gpu-host-memory")) {
+      mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+        return std::make_unique<mlir::gbite::RegisterGpuHostMemoryPass>();
+      });
     }
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
@@ -63,9 +80,6 @@ void registerPassesOnce() {
   });
 }
 
-// The Python-created context only knows what the Python package registered.
-// Add the extensions/translations this pipeline needs (target attributes for
-// nvvm/rocdl, LLVM IR translation interfaces) and load the dialects.
 void prepareContext(mlir::MLIRContext *ctx) {
   mlir::DialectRegistry registry;
   mlir::registerAllExtensions(registry);
@@ -76,59 +90,41 @@ void prepareContext(mlir::MLIRContext *ctx) {
   ctx->loadAllAvailableDialects();
 }
 
-// For every defined external function f emit
-//   void _myrt_packed_f(void **args)   // args[i] = i-th pointer argument
-// Bare-pointer ABI means every argument is a pointer. A scalar argument is an
-// error rather than a silent miscompile.
-void addPackedWrappers(llvm::Module &m) {
-  llvm::LLVMContext &c = m.getContext();
-  llvm::Type *ptrTy = llvm::PointerType::get(c, 0);
+using TensorSig = std::tuple<int, std::string>; // (rank, element type)
+using FuncSig =
+    std::tuple<std::string, std::vector<TensorSig>, std::vector<TensorSig>>;
 
-  llvm::SmallVector<llvm::Function *> targets;
-  for (llvm::Function &f : m) {
-    if (f.isDeclaration() || f.hasLocalLinkage())
-      continue;
-    llvm::StringRef n = f.getName();
-    if (n.starts_with("_mlir_") || n.starts_with("_myrt_") ||
-        n.starts_with("mgpu") || n.starts_with("llvm."))
-      continue;
-    targets.push_back(&f);
-  }
-
-  for (llvm::Function *f : targets) {
-    for (llvm::Argument &a : f->args())
-      if (!a.getType()->isPointerTy())
-        throw std::runtime_error(
-            "function '" + f->getName().str() +
-            "' has a non-pointer argument; pass scalars as "
-            "rank-0 tensors");
-    auto *ft =
-        llvm::FunctionType::get(llvm::Type::getVoidTy(c), {ptrTy}, false);
-    auto *w = llvm::Function::Create(ft, llvm::GlobalValue::ExternalLinkage,
-                                     "_myrt_packed_" + f->getName().str(), &m);
-    llvm::IRBuilder<> b(llvm::BasicBlock::Create(c, "entry", w));
-    llvm::SmallVector<llvm::Value *> args;
-    for (unsigned i = 0; i < f->arg_size(); ++i) {
-      llvm::Value *slot = b.CreateConstGEP1_64(ptrTy, w->getArg(0), i);
-      args.push_back(b.CreateLoad(ptrTy, slot));
-    }
-    b.CreateCall(f, args);
-    b.CreateRetVoid();
-  }
+static std::string elementTypeName(mlir::Type type) {
+  if (type.isF32())
+    return "f32";
+  if (type.isF64())
+    return "f64";
+  if (type.isInteger(64))
+    return "i64";
+  if (type.isInteger(32))
+    return "i32";
+  if (type.isInteger(16))
+    return "i16";
+  if (type.isInteger(8))
+    return "i8";
+  if (type.isInteger(1))
+    return "i1";
+  return "unknown";
 }
 
 } // namespace
 
 class CompileToLLVM {
 private:
-  // Declaration order is initialization order: module first, then pm.
   mlir::ModuleOp module;
   mlir::PassManager pm;
   std::string pipeline;
+  std::vector<FuncSig> signatures;
   void register_passes() {}
 
 public:
-  // PassManager is not copyable; nanobind must not try to copy/move this class.
+  const std::vector<FuncSig> &getSignatures() const { return signatures; }
+
   CompileToLLVM(const CompileToLLVM &) = delete;
   CompileToLLVM &operator=(const CompileToLLVM &) = delete;
 
@@ -140,7 +136,14 @@ public:
   }
 
   mlir::LogicalResult lowerToGPU(const std::string &device_runtime,
-                                 const std::string &chipType) {
+                                 const std::string &chipType,
+                                 const std::string &blasBackend) {
+
+    auto backend = mlir::gbite::parseBlasBackend(blasBackend);
+    if (mlir::failed(backend)) {
+      throw std::runtime_error("unsupported BLAS backend '" + blasBackend +
+                               "'; expected 'cblas' or 'rocblas'");
+    }
 
     std::string supportedDevice = "cpu";
 #ifdef GBITE_CUDA_RUNTIME
@@ -160,11 +163,37 @@ public:
       }
     });
 
-    // Built here (not in the constructor) because chipType is only known here.
-    pipeline = "convert-matmul-to-blas,"
-               "canonicalize,"
+    signatures.clear();
+    module.walk([&](mlir::func::FuncOp func) {
+      if (!func.isPublic())
+        return;
+      auto fnType = func.getFunctionType();
+      std::vector<TensorSig> inputs, outputs;
+      for (mlir::Type type : fnType.getInputs()) {
+        if (auto tensorType = mlir::dyn_cast<mlir::RankedTensorType>(type))
+          inputs.emplace_back(tensorType.getRank(),
+                              elementTypeName(tensorType.getElementType()));
+      }
+      for (mlir::Type type : fnType.getResults()) {
+        if (auto tensorType = mlir::dyn_cast<mlir::RankedTensorType>(type))
+          outputs.emplace_back(tensorType.getRank(),
+                               elementTypeName(tensorType.getElementType()));
+      }
+      if (!inputs.empty() || !outputs.empty())
+        signatures.emplace_back(func.getName().str(), std::move(inputs),
+                                std::move(outputs));
+      func->setAttr("llvm.emit_c_interface",
+                    mlir::UnitAttr::get(func.getContext()));
+    });
+
+    std::string matmulPass =
+        *backend == mlir::gbite::BlasBackend::RocBlas
+            ? "convert-matmul-to-rocblas"
+            : "convert-matmul-to-blas";
+    pipeline = "canonicalize,"
                "one-shot-bufferize{bufferize-function-boundaries "
                "function-boundary-type-conversion=identity-layout-map},"
+               + matmulPass + ","
                "buffer-results-to-out-params,"
                "buffer-deallocation-pipeline,"
                "canonicalize,"
@@ -177,6 +206,7 @@ public:
                "gpu-decompose-memrefs,"
                "expand-strided-metadata,"
                "normalize-memrefs,"
+               "register-gpu-host-memory,"
 #ifdef GBITE_CUDA_RUNTIME
                "gpu.module(convert-scf-to-cf,"
                "convert-gpu-to-nvvm{index-bitwidth=0 "
@@ -187,8 +217,7 @@ public:
                "gpu-module-to-binary{format=bin},"
                "convert-scf-to-cf,"
                "convert-nvvm-to-llvm,"
-               "gpu-to-llvm{use-bare-pointers-for-host "
-               "use-bare-pointers-for-kernels},"
+               "gpu-to-llvm{use-bare-pointers-for-kernels},"
                "finalize-memref-to-llvm{use-generic-functions=1},"
                "convert-to-llvm,"
                "reconcile-unrealized-casts";
@@ -203,8 +232,7 @@ public:
                " index-bitwidth=0 use-bare-ptr-memref-call-conv}),"
                "gpu-module-to-binary{format=bin},"
                "convert-scf-to-cf,"
-               "gpu-to-llvm{use-bare-pointers-for-host "
-               "use-bare-pointers-for-kernels},"
+               "gpu-to-llvm{use-bare-pointers-for-kernels},"
                "finalize-memref-to-llvm{use-generic-functions=1},"
                "convert-to-llvm,"
                "reconcile-unrealized-casts";
@@ -224,7 +252,10 @@ public:
     if (!llvmModule)
       throw std::runtime_error("translateModuleToLLVMIR failed");
 
-    addPackedWrappers(*llvmModule);
+    if (auto *dtors = llvmModule->getGlobalVariable("llvm.global_dtors")) {
+      dtors->setInitializer(
+          llvm::ConstantAggregateZero::get(dtors->getValueType()));
+    }
 
     llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
     std::string terror = "";
@@ -278,10 +309,12 @@ NB_MODULE(gbite_runtime, m) {
       .def(
           "lower_to_gpu",
           [](CompileToLLVM &self, const std::string &device,
-             const std::string &chip) {
-            return mlir::succeeded(self.lowerToGPU(device, chip));
+             const std::string &chip, const std::string &blasBackend) {
+            return mlir::succeeded(self.lowerToGPU(device, chip, blasBackend));
           },
-          nb::arg("device"), nb::arg("chip"))
+          nb::arg("device"), nb::arg("chip"),
+          nb::arg("blas_backend") = "rocblas")
+      .def("signature", [](CompileToLLVM &self) { return self.getSignatures(); })
       .def("build_obj_code", [](CompileToLLVM &self) {
         std::string obj = self.buildObjectCode();
         return nb::bytes(obj.data(), obj.size());

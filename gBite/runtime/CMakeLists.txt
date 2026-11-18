@@ -7,7 +7,22 @@ get_property(extension_libs   GLOBAL PROPERTY MLIR_EXTENSION_LIBS)
 get_property(translation_libs GLOBAL PROPERTY MLIR_TRANSLATION_LIBS)
 
 
+set(GBITE_GPU_RUNTIME "rocm" CACHE STRING "GPU runtime used by gbite_runtime (rocm or cuda)")
+set_property(CACHE GBITE_GPU_RUNTIME PROPERTY STRINGS rocm cuda)
+if(GBITE_GPU_RUNTIME STREQUAL "cuda")
+  set(_gbite_codegen_lib NVPTXCodeGen)
+  set(_gbite_target_lib MLIRNVVMTarget)
+else()
+  set(_gbite_codegen_lib AMDGPUCodeGen)
+  set(_gbite_target_lib MLIRROCDLTarget)
+endif()
+
 nanobind_add_module(gbite_runtime compile.cpp)
+if(GBITE_GPU_RUNTIME STREQUAL "cuda")
+  target_compile_definitions(gbite_runtime PRIVATE GBITE_CUDA_RUNTIME)
+else()
+  target_compile_definitions(gbite_runtime PRIVATE GBITE_ROCM_RUNTIME)
+endif()
 llvm_map_components_to_libnames(llvm_libs
   support
   core
@@ -17,10 +32,13 @@ llvm_map_components_to_libnames(llvm_libs
   mc
   passes
   asmparser
-  AMDGPUCodeGen
+  ${_gbite_codegen_lib}
 )
 
 target_link_libraries(gbite_runtime PRIVATE
+    ConvertMatMulToBlas
+    GpuHostMemory
+
     ${dialect_libs}
     ${conversion_libs}
     ${extension_libs}
@@ -34,7 +52,7 @@ target_link_libraries(gbite_runtime PRIVATE
     MLIRExecutionEngine
     MLIRExecutionEngineUtils
     MLIRTargetLLVMIRExport
-    MLIRROCDLTarget
+    ${_gbite_target_lib}
 
     # registered dialects and passes
     MLIRRegisterAllDialects
